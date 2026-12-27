@@ -184,7 +184,7 @@ function buildStageCards() {
     const swatchBg = `linear-gradient(180deg, ${p.skyTop} 0%, ${p.skyMid} 52%, ${p.surfaceTop} 53%, ${p.soilTop} 100%)`;
 
     card.innerHTML = `
-      <div class="stage-swatch" style="background: ${swatchBg}">
+      <div class="stage-swatch">
         <span class="stage-num">${idx + 1}</span>
       </div>
       <div class="stage-name">${stage.name}</div>
@@ -198,6 +198,9 @@ function buildStageCards() {
         <span><strong>${(best.bestScore || 0).toLocaleString()}</strong> PTS</span>
       </div>
     `;
+
+    // Set via CSSOM (not a style attribute) so the strict CSP style-src 'self' allows it.
+    card.querySelector('.stage-swatch').style.background = swatchBg;
 
     card.addEventListener('click', () => {
       audio.unlock();
