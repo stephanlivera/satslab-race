@@ -1,82 +1,57 @@
-// Crisp DPR-aware Canvas 2D renderer for parallax sky/landscapes, procedural terrain,
-// pickups, articulated suspension buggy, driver, particles, and world popups.
+// Crisp DPR-aware Canvas 2D renderer: camera, terrain, pickups, articulated suspension buggy,
+// particles, speed effects and popups. Sprites come from sprites.js, backgrounds from scenery.js,
+// ground detail and props from props.js; all of them are baked once per stage.
 
 import { TERRAIN_STEP } from './terrain.js';
 import { VEHICLE_SPEC } from './physics.js';
+import {
+  COIN_SPRITE_R,
+  FUEL_SPRITE_HALF_M,
+  GLOW_SPREAD,
+  PUFF_SPREAD,
+  ParticleSprites,
+  WHEEL_SPRITE_SCALE,
+  clamp,
+  detRand,
+  drawProp,
+  makeCoinSprite,
+  makeFlameSprite,
+  makeFuelCanSprite,
+  makeRadialSprite,
+  makeShadowSprite,
+  makeWheelSprites,
+  smooth01,
+} from './sprites.js';
+import { Scenery } from './scenery.js';
+import { bakeDetails, bakeProps, bakeTumbleweed, drawDetails, drawProps } from './props.js';
 
-function clamp(v, min, max) {
-  return v < min ? min : v > max ? max : v;
-}
-
-// Deterministic pseudo-random helper for stars/pebbles/clouds
-function detRand(i, seed) {
-  let x = (i * 374761393 + seed * 668265263) | 0;
-  x = Math.imul(x ^ (x >>> 13), 1274126177);
-  return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
-}
-
-// Parallax layers scroll at a fixed scale so camera zoom never slides the background
-const PARALLAX_PX_PER_M = 40;
-
-// Camera framing (fractions of screen height)
+// Camera framing (fractions of screen size)
+const CAM_ANCHOR_X = 0.36;
 const CAM_ANCHOR_Y = 0.6;
 const CAM_CAR_TOP = 0.16; // keep the car's roof below this line
 const CAM_GROUND_BOTTOM = 0.86; // keep the ground under the car above this line
 const CAM_MIN_ZOOM_FRAC = 0.3; // of base zoom
 const CAM_MAX_VIEW_WIDTH = 280; // meters; stays inside the generated/kept terrain window
 
-// Offscreen sprite resolution: coin radius in sprite pixels (52 px/m max zoom * 0.36 * DPR 2)
-const COIN_SPRITE_R = 38;
-const GLOW_SPRITE_HALF = 48;
-const GLOW_SPREAD = 3; // halo radius relative to the particle radius
+// Menu framing: the buggy parks in the gutter left of the centred card (see .menu-card)
+const MENU_CARD_WIDTH = 780;
+const MENU_CARD_MARGIN = 20;
+const MENU_MIN_GUTTER = 84; // px; narrower screens have no usable gutter
+const CAR_LENGTH = 4.1; // meters, bumper to exhaust plus breathing room
 
-function makeSprite(half, draw) {
-  const c = document.createElement('canvas');
-  c.width = half * 2;
-  c.height = half * 2;
-  const g = c.getContext('2d');
-  g.translate(half, half);
-  draw(g);
-  return c;
-}
+// Popups
+const POPUP_FOLLOW = 0.9; // fraction of car velocity, so text stays with the action
+const POPUP_LIFE = 1.35;
+const POPUP_MARGIN = { side: 14, top: 112, bottom: 118 }; // clear of the HUD panels
+const POPUP_MERGE_TIME = 0.6; // seconds in which "+N" pickups add up into one popup
 
-function makeRadialSprite(half, stops) {
-  return makeSprite(half, (g) => {
-    const grad = g.createRadialGradient(0, 0, 0, 0, 0, half);
-    for (const [offset, color] of stops) grad.addColorStop(offset, color);
-    g.fillStyle = grad;
-    g.fillRect(-half, -half, half * 2, half * 2);
-  });
-}
+// Wheel spin (rad/s) range over which the sharp sprite hands over to the blurred one
+const WHEEL_BLUR_START = 18;
+const WHEEL_BLUR_FULL = 32;
 
-function makeCoinSprite() {
-  const r = COIN_SPRITE_R;
-  return makeSprite(r + 2, (g) => {
-    // Coin disc
-    const grad = g.createLinearGradient(-r, -r, r, r);
-    grad.addColorStop(0, '#fde047');
-    grad.addColorStop(0.5, '#f7931a');
-    grad.addColorStop(1, '#c2410c');
-    g.fillStyle = grad;
-    g.beginPath();
-    g.arc(0, 0, r, 0, Math.PI * 2);
-    g.fill();
-
-    // Inner ring
-    g.strokeStyle = 'rgba(254, 249, 195, 0.85)';
-    g.lineWidth = r * 0.125;
-    g.beginPath();
-    g.arc(0, 0, r * 0.76, 0, Math.PI * 2);
-    g.stroke();
-
-    // Sats / Bitcoin symbol
-    g.fillStyle = '#fffbeb';
-    g.font = `900 ${Math.round(r * 1.18)}px system-ui, sans-serif`;
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    g.fillText('₿', 0, r * 0.06);
-  });
-}
+const STREAK_COUNT = 12;
+const STREAK_MIN_SPEED = 22; // m/s
+const RESIZE_SETTLE_MS = 180;
 
 export class Renderer {
   constructor(canvas) {
@@ -92,39 +67,50 @@ export class Renderer {
     this.initializedCam = false;
 
     this.popups = [];
+    this.fxTime = 0; // visual clock: stops on pause, keeps running on the game-over screen
+    this.landingKick = 0;
+    this.streakLevel = 0;
+    this.turboLevel = 0;
+    this.wheelBlur = [0, 0];
+    this.tumbleweed = null;
+    this.tumbleweedDelay = 3;
 
-    // Pre-rendered sprites (no per-frame gradients or shadowBlur)
+    this.reducedMotion = false;
+    const motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    if (motionQuery) {
+      this.reducedMotion = motionQuery.matches;
+      motionQuery.addEventListener?.('change', (e) => {
+        this.reducedMotion = e.matches;
+      });
+    }
+
+    // Stage-independent sprites
     this.coinSprite = makeCoinSprite();
-    this.coinGlowSprite = makeRadialSprite(GLOW_SPRITE_HALF, [
+    this.fuelSprite = makeFuelCanSprite();
+    this.coinGlowSprite = makeRadialSprite(48, [
       [0, 'rgba(247, 147, 26, 0.36)'],
       [0.1, 'rgba(247, 147, 26, 0.36)'],
       [1, 'rgba(247, 147, 26, 0)'],
     ]);
-    this.fuelGlowSprite = makeRadialSprite(GLOW_SPRITE_HALF, [
+    this.fuelGlowSprite = makeRadialSprite(48, [
       [0, 'rgba(239, 68, 68, 0.42)'],
       [0.1, 'rgba(239, 68, 68, 0.42)'],
       [1, 'rgba(239, 68, 68, 0)'],
     ]);
-    this.glowSprites = new Map(); // particle color -> sprite
+    this.shadowSprite = makeShadowSprite();
+    this.wheelSprites = makeWheelSprites();
+    this.flameOuter = makeFlameSprite('#fbbf24', '#f97316', '#dc2626');
+    this.flameCore = makeFlameSprite('#ffffff', '#bae6fd', '#fde047');
+    this.particleSprites = new ParticleSprites();
+
+    // Stage sprites, baked on first use (see ensureStageAssets)
+    this.scenery = null;
+    this.details = null;
+    this.props = null;
+    this.tumbleweedSprite = null;
+    this.resizedAt = -Infinity;
 
     this.resize();
-  }
-
-  // Flame / spark sprite: solid core plus a soft halo. Expects a #rrggbb color.
-  getGlowSprite(color) {
-    let sprite = this.glowSprites.get(color);
-    if (!sprite) {
-      const core = 1 / GLOW_SPREAD;
-      sprite = makeRadialSprite(GLOW_SPRITE_HALF, [
-        [0, color],
-        [core * 0.92, color],
-        [core * 1.08, `${color}73`],
-        [core * 1.8, `${color}2e`],
-        [1, `${color}00`],
-      ]);
-      this.glowSprites.set(color, sprite);
-    }
-    return sprite;
   }
 
   resize() {
@@ -135,6 +121,22 @@ export class Renderer {
     this.canvas.height = Math.max(1, Math.floor(this.height * this.dpr));
     this.canvas.style.width = `${this.width}px`;
     this.canvas.style.height = `${this.height}px`;
+    this.resizedAt = performance.now();
+  }
+
+  // Bake everything on a stage change; after a resize only the strips are redone, once it settles
+  ensureStageAssets(stage) {
+    if (!this.scenery || this.scenery.stage.id !== stage.id) {
+      this.scenery = new Scenery(stage, this.height, this.dpr);
+      this.details = bakeDetails(stage);
+      this.props = bakeProps(stage);
+      this.tumbleweedSprite = stage.palette.weather === 'dust' ? bakeTumbleweed(stage) : null;
+      return;
+    }
+    const stale = this.scenery.height !== this.height || this.scenery.dpr !== this.dpr;
+    if (stale && performance.now() - this.resizedAt > RESIZE_SETTLE_MS) {
+      this.scenery.bakeStrips(this.height, this.dpr);
+    }
   }
 
   resetCamera(x, y) {
@@ -143,47 +145,92 @@ export class Renderer {
     this.zoom = this.getBaseZoom();
     this.initializedCam = true;
     this.popups.length = 0;
+    this.landingKick = 0;
+    this.streakLevel = 0;
+    this.turboLevel = 0;
+    this.wheelBlur.fill(0);
+    this.tumbleweed = null;
+    this.tumbleweedDelay = 3;
   }
 
   getBaseZoom() {
     return clamp(Math.min(this.width / 26, this.height / 14.5), 26, 52);
   }
 
+  // ---------- Popups ----------
+
   addPopup(text, worldX, worldY, color = '#fef08a', size = 19) {
+    const amount = /^\+(\d+)$/.exec(text);
+    if (amount) {
+      // Popups travel with the car, so a coin arc would stack up; add the amounts instead
+      const open = this.popups.find((p) => p.amount && p.maxLife - p.life < POPUP_MERGE_TIME);
+      if (open) {
+        open.amount += Number(amount[1]);
+        open.text = `+${open.amount}`;
+        open.life = open.maxLife;
+        open.x = worldX;
+        open.y = Math.max(open.y, worldY);
+        open.halfW = 0;
+        return;
+      }
+    }
+
+    // Start above any fresh popup already sitting in the same spot
+    let y = worldY;
+    for (const p of this.popups) {
+      if (Math.abs(p.x - worldX) < 4 && Math.abs(p.y - y) < 0.7) y = p.y + 0.75;
+    }
+
     this.popups.push({
       text,
       x: worldX,
-      y: worldY,
+      y,
       color,
       size,
-      life: 1.35,
-      maxLife: 1.35,
+      amount: amount ? Number(amount[1]) : 0,
+      halfW: 0, // measured on first draw
+      life: POPUP_LIFE,
+      maxLife: POPUP_LIFE,
     });
   }
 
-  updatePopups(dt) {
+  updatePopups(dt, carVx) {
     let write = 0;
     for (let i = 0; i < this.popups.length; i++) {
       const p = this.popups[i];
       p.life -= dt;
       if (p.life <= 0) continue;
+      p.x += carVx * POPUP_FOLLOW * dt;
       p.y += dt * 1.45;
       this.popups[write++] = p;
     }
     this.popups.length = write;
   }
 
-  updateCamera(sim, interpCar, dt, isMenu = false) {
-    const baseZoom = this.getBaseZoom();
+  // ---------- Camera ----------
 
+  updateMenuCamera(car) {
+    const baseZoom = this.getBaseZoom() * 0.96;
+    const cardW = Math.min(MENU_CARD_WIDTH, this.width - MENU_CARD_MARGIN * 2);
+    const gutter = (this.width - cardW) / 2;
+    if (gutter >= MENU_MIN_GUTTER) {
+      // Shrink to fit the gutter if needed, then centre the car in it
+      this.zoom = Math.min(baseZoom, (gutter * 0.9) / CAR_LENGTH);
+      this.camX = car.x + (CAM_ANCHOR_X * this.width - gutter / 2) / this.zoom;
+    } else {
+      this.zoom = baseZoom;
+      this.camX = car.x + 4.5;
+    }
+    this.camY = car.y + 1.4;
+  }
+
+  updateCamera(sim, interpCar, dt, isMenu = false) {
     if (isMenu) {
-      // Gentle scenic glide on menu screen
-      this.camX = interpCar.x + 4.5;
-      this.camY = interpCar.y + 1.4;
-      this.zoom = baseZoom * 0.96;
+      this.updateMenuCamera(interpCar);
       return;
     }
 
+    const baseZoom = this.getBaseZoom();
     const speed = Math.hypot(sim.car.vx, sim.car.vy);
     const groundY = sim.terrain.getHeight(interpCar.x);
     const altitude = Math.max(0, interpCar.y - groundY - 1.5);
@@ -236,276 +283,122 @@ export class Renderer {
   }
 
   worldToScreen(wx, wy, shakeX = 0, shakeY = 0) {
-    const anchorX = this.width * 0.36;
-    const anchorY = this.height * CAM_ANCHOR_Y;
     return {
-      x: anchorX + (wx - this.camX) * this.zoom + shakeX,
-      y: anchorY - (wy - this.camY) * this.zoom + shakeY,
+      x: this.width * CAM_ANCHOR_X + (wx - this.camX) * this.zoom + shakeX,
+      y: this.height * CAM_ANCHOR_Y - (wy - this.camY) * this.zoom + shakeY,
     };
   }
 
-  render(sim, alpha, realDt, isMenu = false, allowShake = true) {
+  // Layered sines instead of per-frame noise, plus a short downward dip on impacts.
+  // sim.screenShake supplies the decay.
+  getShake(sim, dt, allowShake) {
+    if (!allowShake || this.reducedMotion) {
+      this.landingKick = 0;
+      return { x: 0, y: 0 };
+    }
+    const s = clamp(sim.screenShake, 0, 1);
+    this.landingKick += (s * 9 - this.landingKick) * (1 - Math.exp(-dt * 26));
+    if (s <= 0.005) return { x: 0, y: this.landingKick };
+
+    const t = this.fxTime;
+    const amp = 3 * s + 7 * s * s;
+    return {
+      x: amp * 0.8 * (0.6 * Math.sin(t * 43 + 1.3) + 0.4 * Math.sin(t * 71 + 4.1)),
+      y: amp * (0.6 * Math.sin(t * 51 + 2.6) + 0.4 * Math.sin(t * 83 + 0.4)) + this.landingKick,
+    };
+  }
+
+  // ---------- Frame ----------
+
+  // dt drives every visual effect: pass 0 to freeze them (pause).
+  // carFrozen: the simulation has stopped (game over) but effects still play out.
+  render(sim, alpha, dt, { isMenu = false, allowShake = true, carFrozen = false } = {}) {
     const ctx = this.ctx;
+    const { width: w, height: h } = this;
     const stage = sim.stage;
-    const palette = stage.palette;
     const car = sim.getInterpolatedCar(alpha);
+    const vx = carFrozen ? 0 : sim.car.vx;
+    const speed = carFrozen ? 0 : Math.hypot(sim.car.vx, sim.car.vy);
 
-    this.updateCamera(sim, car, realDt, isMenu);
-    this.updatePopups(realDt);
+    this.ensureStageAssets(stage);
+    this.fxTime += dt;
+    this.updateCamera(sim, car, dt, isMenu);
+    this.updatePopups(dt, vx);
+    const { x: shakeX, y: shakeY } = this.getShake(sim, dt, allowShake);
 
-    const shakeMag = allowShake ? sim.screenShake * 11 : 0;
-    const shakeX = shakeMag > 0.1 ? (Math.random() - 0.5) * 2 * shakeMag : 0;
-    const shakeY = shakeMag > 0.1 ? (Math.random() - 0.5) * 2 * shakeMag : 0;
+    const ease = 1 - Math.exp(-dt * 9);
+    this.turboLevel += ((car.turboActive && !carFrozen ? 1 : 0) - this.turboLevel) * ease;
+    const streakTarget = Math.max(
+      clamp((speed - STREAK_MIN_SPEED) / 10, 0, 1),
+      car.turboActive && !carFrozen ? 0.75 : 0
+    );
+    this.streakLevel += (streakTarget - this.streakLevel) * ease;
+
+    const view = {
+      ox: w * CAM_ANCHOR_X - this.camX * this.zoom + shakeX,
+      oy: h * CAM_ANCHOR_Y + this.camY * this.zoom + shakeY,
+      zoom: this.zoom,
+      left: this.camX - (w * CAM_ANCHOR_X) / this.zoom,
+      right: this.camX + (w * (1 - CAM_ANCHOR_X)) / this.zoom,
+    };
 
     ctx.save();
     ctx.scale(this.dpr, this.dpr);
 
-    // 1. Sky gradient + celestial elements + parallax layers
-    this.drawSky(ctx, stage, sim.time);
-    this.drawParallaxMountains(ctx, stage);
+    // 1. Sky and baked parallax landscape
+    this.scenery.drawSky(ctx, w, h, this.camX, sim.time, this.fxTime, this.reducedMotion);
+    this.scenery.drawStrips(ctx, w, h, this.camX, this.camY);
 
-    // 2. Terrain cross-section & distance posts
-    this.drawTerrain(ctx, sim.terrain, stage, shakeX, shakeY);
+    // 2. Background props, their feet hidden by the terrain drawn next
+    drawProps(ctx, this.props, stage, sim.terrain, view);
+    this.drawTumbleweed(ctx, sim.terrain, view, dt);
 
-    // 3. Pickups (fuel cans & Sats coins)
-    this.drawPickups(ctx, sim.terrain.pickups, sim.time, shakeX, shakeY);
+    // 3. Terrain cross-section, distance posts, weather, car shadow
+    this.drawTerrain(ctx, sim.terrain, stage, view);
+    this.scenery.drawWeather(ctx, w, h, this.camX, this.camY, this.fxTime);
+    this.drawCarShadow(ctx, sim.terrain, car, view);
 
-    // 4. Particles behind/around car
-    this.drawParticles(ctx, sim.particles.particles, shakeX, shakeY);
+    // 4. Pickups (fuel cans & Sats coins)
+    this.drawPickups(ctx, sim.terrain.pickups, sim.time, view);
 
-    // 5. Vehicle & Driver
-    this.drawVehicle(ctx, car, stage, shakeX, shakeY);
+    // 5. Particles behind/around car
+    this.drawParticles(ctx, sim.particles.particles, stage, view);
 
-    // 6. Floating score / trick popups
+    // 6. Vehicle & Driver
+    this.drawVehicle(ctx, car, stage, shakeX, shakeY, dt, carFrozen);
+
+    // 7. Speed streaks and floating popups
+    this.drawSpeedStreaks(ctx);
     this.drawPopups(ctx, shakeX, shakeY);
 
     ctx.restore();
   }
 
-  drawSky(ctx, stage, time) {
-    const { width: w, height: h } = this;
-    const p = stage.palette;
-
-    const grad = ctx.createLinearGradient(0, 0, 0, h);
-    grad.addColorStop(0, p.skyTop);
-    grad.addColorStop(0.55, p.skyMid);
-    grad.addColorStop(1, p.skyBottom);
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, w, h);
-
-    // Twinkling stars for Lunar stage
-    if (p.stars) {
-      const starCount = 110;
-      for (let i = 0; i < starCount; i++) {
-        const sx =
-          ((detRand(i, 11) * (w + 200) - this.camX * (0.4 + (i % 3) * 0.25)) % (w + 40) +
-            (w + 40)) %
-            (w + 40) -
-          20;
-        const sy = detRand(i, 29) * h * 0.68;
-        const r = 0.6 + detRand(i, 43) * 1.5;
-        const twinkle = 0.55 + 0.45 * Math.sin(time * (1.2 + detRand(i, 59) * 2.5) + i);
-        ctx.fillStyle = `rgba(241, 245, 249, ${(twinkle * 0.85).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(sx, sy, r, 0, Math.PI * 2);
-        ctx.fill();
-      }
+  // Now and then a tumbleweed rolls through the desert background
+  drawTumbleweed(ctx, terrain, view, dt) {
+    if (!this.tumbleweedSprite || this.reducedMotion) return;
+    if (!this.tumbleweed) {
+      this.tumbleweedDelay -= dt;
+      if (this.tumbleweedDelay > 0) return;
+      this.tumbleweed = { x: view.right + 2, rot: 0, speed: 3.5 + Math.random() * 3 };
     }
-
-    // Sun (Alpine / Desert)
-    if (p.sunPos) {
-      const sx = w * p.sunPos.x - (this.camX * 0.12) % (w * 0.4);
-      const sy = h * p.sunPos.y;
-      const r = p.sunPos.r;
-
-      const glow = ctx.createRadialGradient(sx, sy, r * 0.3, sx, sy, r * 4.2);
-      glow.addColorStop(0, p.sunGlow);
-      glow.addColorStop(1, 'rgba(255, 255, 255, 0)');
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(sx, sy, r * 4.2, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = p.sunColor;
-      ctx.beginPath();
-      ctx.arc(sx, sy, r, 0, Math.PI * 2);
-      ctx.fill();
+    const t = this.tumbleweed;
+    t.x -= t.speed * dt;
+    t.rot -= (t.speed / 0.45) * dt;
+    if (t.x < view.left - 3 || t.x > view.right + 30) {
+      this.tumbleweed = null;
+      this.tumbleweedDelay = 5 + Math.random() * 9;
+      return;
     }
-
-    // Luminous Earth in Lunar sky
-    if (p.earth) {
-      const ex = w * p.earth.x;
-      const ey = h * p.earth.y;
-      const r = p.earth.r;
-
-      // Atmosphere glow
-      const glow = ctx.createRadialGradient(ex, ey, r * 0.8, ex, ey, r * 2.3);
-      glow.addColorStop(0, 'rgba(56, 189, 248, 0.35)');
-      glow.addColorStop(1, 'rgba(56, 189, 248, 0)');
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(ex, ey, r * 2.3, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(ex, ey, r, 0, Math.PI * 2);
-      ctx.clip();
-
-      // Ocean base
-      const ocean = ctx.createRadialGradient(ex - r * 0.35, ey - r * 0.3, r * 0.2, ex, ey, r);
-      ocean.addColorStop(0, '#38bdf8');
-      ocean.addColorStop(0.65, '#1d4ed8');
-      ocean.addColorStop(1, '#0f172a');
-      ctx.fillStyle = ocean;
-      ctx.fillRect(ex - r, ey - r, r * 2, r * 2);
-
-      // Stylized continents
-      ctx.fillStyle = '#34d399';
-      ctx.beginPath();
-      ctx.ellipse(ex - r * 0.22, ey - r * 0.12, r * 0.42, r * 0.24, -0.35, 0, Math.PI * 2);
-      ctx.ellipse(ex + r * 0.28, ey + r * 0.16, r * 0.32, r * 0.22, 0.4, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Cloud wisps
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.36)';
-      ctx.beginPath();
-      ctx.ellipse(ex - r * 0.05, ey - r * 0.36, r * 0.55, r * 0.12, 0.15, 0, Math.PI * 2);
-      ctx.ellipse(ex + r * 0.1, ey + r * 0.32, r * 0.45, r * 0.1, -0.2, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Terminator shadow crescent
-      ctx.fillStyle = 'rgba(2, 6, 23, 0.48)';
-      ctx.beginPath();
-      ctx.arc(ex + r * 0.46, ey + r * 0.15, r * 1.05, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-
-    // Parallax drifting clouds (Alpine & Desert)
-    if (p.clouds) {
-      ctx.fillStyle = p.clouds;
-      const span = w + 320;
-      for (let i = 0; i < 7; i++) {
-        const speed = 2.5 + (i % 3) * 1.6;
-        const cx =
-          ((detRand(i, 71) * span - this.camX * (2.2 + (i % 3) * 1.1) - time * speed) % span +
-            span) %
-            span -
-          160;
-        const cy = h * (0.11 + detRand(i, 83) * 0.24);
-        const cw = 75 + detRand(i, 97) * 95;
-        const ch = 16 + detRand(i, 103) * 16;
-
-        const puffs = [
-          [cx, cy, cw * 0.48, ch * 0.52],
-          [cx - cw * 0.26, cy + ch * 0.14, cw * 0.3, ch * 0.4],
-          [cx + cw * 0.25, cy + ch * 0.14, cw * 0.32, ch * 0.38],
-        ];
-        for (let j = 0; j < puffs.length; j++) {
-          ctx.beginPath();
-          ctx.ellipse(puffs[j][0], puffs[j][1], puffs[j][2], puffs[j][3], 0, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-    }
+    const y = terrain.getHeight(t.x) + 0.42 + Math.abs(Math.sin(t.x * 0.55)) * 0.55;
+    drawProp(ctx, this.tumbleweedSprite, view.ox + t.x * view.zoom, view.oy - y * view.zoom, view.zoom, t.rot);
   }
 
-  drawParallaxMountains(ctx, stage) {
-    const { width: w, height: h } = this;
+  drawTerrain(ctx, terrain, stage, view) {
     const p = stage.palette;
-
-    const layers = [
-      {
-        color: p.farMountain,
-        snow: p.snowCaps,
-        parallax: 0.08,
-        baseY: h * 0.62,
-        amp: h * 0.18,
-        freq: 0.0042,
-        sharpness: stage.id === 'alpine' ? 1.55 : stage.id === 'desert' ? 0.7 : 0.95,
-        seed: stage.seed + 1,
-      },
-      {
-        color: p.midMountain,
-        snow: stage.id === 'alpine' ? 'rgba(226, 238, 248, 0.22)' : null,
-        parallax: 0.17,
-        baseY: h * 0.72,
-        amp: h * 0.13,
-        freq: 0.0065,
-        sharpness: stage.id === 'alpine' ? 1.3 : stage.id === 'desert' ? 0.65 : 0.9,
-        seed: stage.seed + 2,
-      },
-      {
-        color: p.nearHill,
-        snow: null,
-        parallax: 0.32,
-        baseY: h * 0.82,
-        amp: h * 0.085,
-        freq: 0.0105,
-        sharpness: 0.85,
-        seed: stage.seed + 3,
-      },
-    ];
-
-    for (let l = 0; l < layers.length; l++) {
-      const layer = layers[l];
-      const offsetPx = this.camX * PARALLAX_PX_PER_M * layer.parallax;
-      const stepPx = 18;
-
-      // Vertical parallax eases to a limit so long climbs can't push a layer off screen
-      const maxShiftY = h * 0.1;
-      const shiftY =
-        maxShiftY * Math.tanh(((this.camY - 2) * layer.parallax * 6) / maxShiftY);
-
-      ctx.beginPath();
-      ctx.moveTo(0, h);
-
-      const ridgeY = [];
-      for (let x = 0; x <= w + stepPx; x += stepPx) {
-        const sample = (x + offsetPx) * layer.freq;
-        let v =
-          Math.sin(sample + layer.seed * 0.17) * 0.55 +
-          Math.sin(sample * 2.13 + layer.seed * 0.41) * 0.3 +
-          Math.sin(sample * 4.07 + layer.seed * 0.73) * 0.15;
-
-        if (layer.sharpness > 1.0) {
-          v = 1 - Math.abs(v) * layer.sharpness;
-        } else if (stage.id === 'lunar') {
-          // Slight crater dips on lunar silhouette
-          v = v * 0.75 - Math.max(0, Math.sin(sample * 3.1) - 0.65) * 0.9;
-        }
-
-        const y = layer.baseY - v * layer.amp + shiftY;
-        ridgeY.push({ x, y });
-        ctx.lineTo(x, y);
-      }
-
-      ctx.lineTo(w + stepPx, h);
-      ctx.closePath();
-      ctx.fillStyle = layer.color;
-      ctx.fill();
-
-      // Subtle snow rim highlight on alpine peaks
-      if (layer.snow) {
-        ctx.beginPath();
-        for (let i = 0; i < ridgeY.length; i++) {
-          const pt = ridgeY[i];
-          if (i === 0) ctx.moveTo(pt.x, pt.y);
-          else ctx.lineTo(pt.x, pt.y);
-        }
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = layer.snow;
-        ctx.stroke();
-      }
-    }
-  }
-
-  drawTerrain(ctx, terrain, stage, shakeX, shakeY) {
-    const p = stage.palette;
-    const anchorX = this.width * 0.36;
-    const leftWorldX = this.camX - anchorX / this.zoom - 4;
-    const rightWorldX = this.camX + (this.width - anchorX) / this.zoom + 4;
+    const zoom = this.zoom;
+    const leftWorldX = view.left - 4;
+    const rightWorldX = view.right + 4;
 
     const minIdx = Math.max(terrain.startIndex, Math.floor(leftWorldX / TERRAIN_STEP) - 1);
     const maxIdx = Math.min(
@@ -520,9 +413,9 @@ export class Renderer {
     for (let idx = minIdx; idx <= maxIdx; idx++) {
       const wx = idx * TERRAIN_STEP;
       const wy = terrain.getVertexY(idx);
-      const sp = this.worldToScreen(wx, wy, shakeX, shakeY);
-      pts.push({ idx, wx, wy, x: sp.x, y: sp.y });
-      if (sp.y < minScreenY) minScreenY = sp.y;
+      const y = view.oy - wy * zoom;
+      pts.push({ idx, wx, wy, x: view.ox + wx * zoom, y });
+      if (y < minScreenY) minScreenY = y;
     }
 
     // Main soil cross-section fill
@@ -547,12 +440,12 @@ export class Renderer {
 
     // Strata waves parallel to surface
     ctx.strokeStyle = p.strata;
-    ctx.lineWidth = Math.max(4, this.zoom * 0.24);
+    ctx.lineWidth = Math.max(2, zoom * 0.24);
     for (let band = 1; band <= 4; band++) {
-      const depthPx = band * this.zoom * 1.15;
+      const depthPx = band * zoom * 1.15;
       ctx.beginPath();
       for (let i = 0; i < pts.length; i++) {
-        const sy = pts[i].y + depthPx + Math.sin(pts[i].wx * 0.35 + band) * 5;
+        const sy = pts[i].y + depthPx + Math.sin(pts[i].wx * 0.35 + band) * zoom * 0.11;
         if (i === 0) ctx.moveTo(pts[i].x, sy);
         else ctx.lineTo(pts[i].x, sy);
       }
@@ -561,12 +454,13 @@ export class Renderer {
 
     // Deterministic rocks/pebbles inside soil
     ctx.fillStyle = p.pebble;
-    for (let i = 0; i < pts.length; i += 2) {
+    for (let i = 0; i < pts.length; i++) {
       const idx = pts[i].idx;
+      if (idx % 2 !== 0) continue; // by world index, so pebbles don't flicker while scrolling
       const r1 = detRand(idx, stage.seed + 301);
       if (r1 < 0.45) continue;
-      const depth = (0.55 + detRand(idx, stage.seed + 307) * 3.8) * this.zoom;
-      const rx = (0.14 + detRand(idx, stage.seed + 311) * 0.24) * this.zoom;
+      const depth = (0.55 + detRand(idx, stage.seed + 307) * 3.8) * zoom;
+      const rx = (0.14 + detRand(idx, stage.seed + 311) * 0.24) * zoom;
       const ry = rx * (0.55 + detRand(idx, stage.seed + 313) * 0.35);
       ctx.beginPath();
       ctx.ellipse(pts[i].x, pts[i].y + depth, rx, ry, r1 * Math.PI, 0, Math.PI * 2);
@@ -576,7 +470,7 @@ export class Renderer {
     ctx.restore();
 
     // Thick top surface crust
-    const crustThickness = Math.max(5, this.zoom * 0.22);
+    const crustThickness = Math.max(5, zoom * 0.22);
     ctx.beginPath();
     for (let i = 0; i < pts.length; i++) {
       if (i === 0) ctx.moveTo(pts[i].x, pts[i].y + crustThickness * 0.3);
@@ -594,42 +488,29 @@ export class Renderer {
       if (i === 0) ctx.moveTo(pts[i].x, pts[i].y);
       else ctx.lineTo(pts[i].x, pts[i].y);
     }
-    ctx.lineWidth = Math.max(2.5, this.zoom * 0.11);
+    ctx.lineWidth = Math.max(2.5, zoom * 0.11);
     ctx.strokeStyle = p.surfaceTop;
     ctx.stroke();
 
-    // Stage-specific surface detail (grass blades / sand crests / lunar dust specks)
-    if (p.surfaceType === 'grass') {
-      ctx.strokeStyle = p.surfaceHighlight;
-      ctx.lineWidth = 1.6;
-      for (let i = 0; i < pts.length; i++) {
-        const idx = pts[i].idx;
-        if (detRand(idx, 501) > 0.55) {
-          const bx = pts[i].x;
-          const by = pts[i].y;
-          const gh = (0.14 + detRand(idx, 509) * 0.14) * this.zoom;
-          const lean = (detRand(idx, 521) - 0.5) * 6;
-          ctx.beginPath();
-          ctx.moveTo(bx, by);
-          ctx.lineTo(bx + lean, by - gh);
-          ctx.stroke();
-        }
-      }
-    }
+    // Grass and stones / sand ripples and lips / craters and regolith rocks
+    drawDetails(ctx, this.details, stage, pts, zoom);
 
     // Distance marker flags every 50m (starting at 50m)
     const firstMark = Math.max(50, Math.ceil(leftWorldX / 50) * 50);
     for (let mx = firstMark; mx <= rightWorldX; mx += 50) {
-      const my = terrain.getHeight(mx);
-      const sp = this.worldToScreen(mx, my, shakeX, shakeY);
-      const poleH = this.zoom * 1.45;
+      const sx = view.ox + mx * zoom;
+      const sy = view.oy - terrain.getHeight(mx) * zoom;
+      const poleH = zoom * 1.45;
 
-      // Pole
-      ctx.strokeStyle = 'rgba(226, 232, 240, 0.72)';
-      ctx.lineWidth = 2.2;
+      // Pole, with a dark edge so it reads against bright skies
       ctx.beginPath();
-      ctx.moveTo(sp.x, sp.y + 2);
-      ctx.lineTo(sp.x, sp.y - poleH);
+      ctx.moveTo(sx, sy + 2);
+      ctx.lineTo(sx, sy - poleH);
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.55)';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.9)';
+      ctx.lineWidth = 2;
       ctx.stroke();
 
       // Flag badge
@@ -641,113 +522,136 @@ export class Renderer {
       ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
       ctx.strokeStyle = stage.accent;
       ctx.lineWidth = 1.5;
-      this.roundRect(ctx, sp.x, sp.y - poleH, bw, bh, 4);
+      this.roundRect(ctx, sx, sy - poleH, bw, bh, 4);
       ctx.fill();
       ctx.stroke();
 
       ctx.fillStyle = '#f8fafc';
       ctx.textBaseline = 'middle';
       ctx.textAlign = 'left';
-      ctx.fillText(label, sp.x + 6, sp.y - poleH + bh / 2 + 0.5);
+      ctx.fillText(label, sx + 6, sy - poleH + bh / 2 + 0.5);
     }
   }
 
-  drawPickups(ctx, pickups, time, shakeX, shakeY) {
-    const anchorX = this.width * 0.36;
-    const leftX = this.camX - anchorX / this.zoom - 3;
-    const rightX = this.camX + (this.width - anchorX) / this.zoom + 3;
+  // Soft shadow on the ground below the car: tilts with the slope, widens and fades with height
+  drawCarShadow(ctx, terrain, car, view) {
+    const z = view.zoom;
+    const groundY = terrain.getHeight(car.x);
+    const altitude = Math.max(0, car.y - groundY - 1.3);
+    const n = terrain.getNormal(car.x);
+    const width = (4.3 + altitude * 0.28) * z;
+    const height = (0.62 + altitude * 0.03) * z;
+
+    ctx.save();
+    ctx.translate(view.ox + car.x * z, view.oy - groundY * z);
+    ctx.rotate(-Math.atan2(-n.x, n.y));
+    ctx.globalAlpha = 0.62 / (1 + altitude * 0.2);
+    ctx.drawImage(this.shadowSprite, -width / 2, -height * 0.34, width, height);
+    ctx.restore();
+  }
+
+  drawPickups(ctx, pickups, time, view) {
+    const scale = view.zoom;
+    const leftX = view.left - 3;
+    const rightX = view.right + 3;
 
     for (let i = 0; i < pickups.length; i++) {
       const p = pickups[i];
       if (p.collected || p.x < leftX || p.x > rightX) continue;
 
       const bob = Math.sin(time * 4.2 + p.phase) * 0.14;
-      const sp = this.worldToScreen(p.x, p.y + bob, shakeX, shakeY);
-      const scale = this.zoom;
+      const x = view.ox + p.x * scale;
+      const y = view.oy - (p.y + bob) * scale;
 
       if (p.type === 'fuel') {
         // Pulsing warm glow behind fuel can
         const pulse = 0.85 + 0.15 * Math.sin(time * 6 + p.phase);
         const glowR = scale * 0.95 * pulse;
-        ctx.drawImage(this.fuelGlowSprite, sp.x - glowR, sp.y - glowR, glowR * 2, glowR * 2);
-
-        // Red jerrycan body
-        const w = scale * 0.66;
-        const h = scale * 0.78;
-        ctx.save();
-        ctx.translate(sp.x, sp.y);
-
-        // Nozzle cap
-        ctx.fillStyle = '#fde047';
-        ctx.fillRect(w * 0.08, -h * 0.62, w * 0.26, h * 0.16);
-
-        // Handle cutout outline
-        ctx.strokeStyle = '#ef4444';
-        ctx.lineWidth = Math.max(2, scale * 0.08);
-        ctx.beginPath();
-        ctx.moveTo(-w * 0.32, -h * 0.46);
-        ctx.lineTo(-w * 0.32, -h * 0.6);
-        ctx.lineTo(w * 0.04, -h * 0.6);
-        ctx.lineTo(w * 0.04, -h * 0.46);
-        ctx.stroke();
-
-        // Can body
-        ctx.fillStyle = '#dc2626';
-        ctx.strokeStyle = '#fca5a5';
-        ctx.lineWidth = 1.6;
-        this.roundRect(ctx, -w / 2, -h / 2, w, h, Math.max(3, scale * 0.1));
-        ctx.fill();
-        ctx.stroke();
-
-        // White embossed X / Fuel icon
-        ctx.fillStyle = '#fef2f2';
-        ctx.font = `800 ${Math.max(9, Math.round(scale * 0.34))}px system-ui, sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText('F', 0, scale * 0.03);
-
-        ctx.restore();
+        ctx.drawImage(this.fuelGlowSprite, x - glowR, y - glowR, glowR * 2, glowR * 2);
+        const half = scale * FUEL_SPRITE_HALF_M;
+        ctx.drawImage(this.fuelSprite, x - half, y - half, half * 2, half * 2);
       } else if (p.type === 'coin') {
         const r = scale * 0.36;
         const shimmer = 0.85 + 0.15 * Math.cos(time * 5 + p.phase);
 
         // Soft gold glow
         const glowR = r * 1.9;
-        ctx.drawImage(this.coinGlowSprite, sp.x - glowR, sp.y - glowR, glowR * 2, glowR * 2);
+        ctx.drawImage(this.coinGlowSprite, x - glowR, y - glowR, glowR * 2, glowR * 2);
 
         // Coin face, squeezed horizontally for the shimmer
         const halfH = (r * (COIN_SPRITE_R + 2)) / COIN_SPRITE_R;
         const halfW = halfH * shimmer;
-        ctx.drawImage(this.coinSprite, sp.x - halfW, sp.y - halfH, halfW * 2, halfH * 2);
+        ctx.drawImage(this.coinSprite, x - halfW, y - halfH, halfW * 2, halfH * 2);
       }
     }
   }
 
-  drawParticles(ctx, particles, shakeX, shakeY) {
+  drawParticles(ctx, particles, stage, view) {
+    const { ox, oy, zoom } = view;
+    const sprites = this.particleSprites;
+    const daylight = Boolean(stage.palette.daylight);
+    let glowCount = 0;
+
+    // Solid and soft particles
     for (let i = 0; i < particles.length; i++) {
       const p = particles[i];
       const frac = Math.max(0, p.life / p.maxLife);
-      const sp = this.worldToScreen(p.x, p.y, shakeX, shakeY);
-      const r = (p.sizeEnd + (p.size - p.sizeEnd) * frac) * this.zoom;
-      if (r <= 0.3) continue;
+      const r = (p.sizeEnd + (p.size - p.sizeEnd) * frac) * zoom;
+      const x = ox + p.x * zoom;
+      const y = oy - p.y * zoom;
 
-      ctx.globalAlpha = p.alpha * frac;
-      if (p.glow) {
-        const half = r * GLOW_SPREAD;
-        ctx.drawImage(this.getGlowSprite(p.color), sp.x - half, sp.y - half, half * 2, half * 2);
-      } else {
+      if (p.shape === 'glow') {
+        glowCount++;
+        // Additive light alone vanishes on a bright sky, so lay down a normal copy first
+        if (daylight && r > 0.3) {
+          const half = r * GLOW_SPREAD;
+          ctx.globalAlpha = p.alpha * frac * 0.8;
+          ctx.drawImage(sprites.glow(p.color), x - half, y - half, half * 2, half * 2);
+        }
+      } else if (p.shape === 'puff') {
+        const half = r * PUFF_SPREAD;
+        ctx.globalAlpha = p.alpha * Math.min(1, frac * 1.4);
+        ctx.drawImage(sprites.puff(p.color), x - half, y - half, half * 2, half * 2);
+      } else if (r > 0.3) {
+        // Angular chip: an uneven rotated quad
+        const c = Math.cos(p.rot) * r;
+        const s = Math.sin(p.rot) * r;
+        ctx.globalAlpha = p.alpha * Math.min(1, frac * 2.5);
         ctx.fillStyle = p.color;
         ctx.beginPath();
-        ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
+        ctx.moveTo(x + c * 1.15, y + s * 1.15);
+        ctx.lineTo(x - s * 0.75, y + c * 0.75);
+        ctx.lineTo(x - c * 0.8 - s * 0.2, y - s * 0.8 + c * 0.2);
+        ctx.lineTo(x + s * 0.85, y - c * 0.85);
+        ctx.closePath();
         ctx.fill();
       }
+    }
+
+    // All glows in one additive batch
+    if (glowCount > 0) {
+      ctx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < particles.length; i++) {
+        const p = particles[i];
+        if (p.shape !== 'glow') continue;
+        const frac = Math.max(0, p.life / p.maxLife);
+        const r = (p.sizeEnd + (p.size - p.sizeEnd) * frac) * zoom;
+        if (r <= 0.3) continue;
+        const half = r * GLOW_SPREAD;
+        ctx.globalAlpha = p.alpha * frac * (daylight ? 0.5 : 1);
+        ctx.drawImage(sprites.glow(p.color), ox + p.x * zoom - half, oy - p.y * zoom - half, half * 2, half * 2);
+      }
+      ctx.globalCompositeOperation = 'source-over';
     }
     ctx.globalAlpha = 1;
   }
 
-  drawVehicle(ctx, car, stage, shakeX, shakeY) {
+  // ---------- Vehicle ----------
+
+  drawVehicle(ctx, car, stage, shakeX, shakeY, dt, carFrozen) {
     const sp = this.worldToScreen(car.x, car.y, shakeX, shakeY);
     const z = this.zoom;
+    const rim = stage.palette.rimLight;
 
     ctx.save();
     ctx.translate(sp.x, sp.y);
@@ -768,51 +672,15 @@ export class Renderer {
     ctx.closePath();
     ctx.fill();
 
-    // 1. Draw articulated suspension struts & coil springs behind chassis/wheels
+    // 1. Control arms from the centre underbody to each hub, behind everything
     for (let i = 0; i < car.wheels.length; i++) {
       const w = car.wheels[i];
-      const mx = w.mx * z;
-      const my = -w.my * z;
-      const hubX = mx;
-      const hubY = my + w.ext * z; // +y down in canvas = suspension extension
-
-      // Control arm link from center underbody to hub
-      const pivotX = (i === 0 ? -0.45 : 0.45) * z;
-      const pivotY = 0.12 * z;
       ctx.strokeStyle = '#475569';
       ctx.lineWidth = Math.max(3, z * 0.11);
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(pivotX, pivotY);
-      ctx.lineTo(hubX, hubY);
-      ctx.stroke();
-
-      // Inner shock absorber shaft
-      ctx.strokeStyle = '#cbd5e1';
-      ctx.lineWidth = Math.max(2, z * 0.065);
-      ctx.beginPath();
-      ctx.moveTo(mx, my - 0.14 * z);
-      ctx.lineTo(hubX, hubY);
-      ctx.stroke();
-
-      // Animated zigzag coil spring
-      const coils = 5;
-      const topY = my - 0.04 * z;
-      const botY = hubY - 0.14 * z;
-      const spanY = Math.max(4, botY - topY);
-      const coilW = z * 0.11;
-      ctx.strokeStyle = '#f7931a';
-      ctx.lineWidth = Math.max(1.8, z * 0.055);
-      ctx.lineJoin = 'round';
-      ctx.beginPath();
-      ctx.moveTo(mx, topY);
-      for (let c = 1; c <= coils; c++) {
-        const yMid = topY + ((c - 0.5) / coils) * spanY;
-        const yEnd = topY + (c / coils) * spanY;
-        const side = c % 2 === 0 ? 1 : -1;
-        ctx.lineTo(mx + side * coilW, yMid);
-        ctx.lineTo(mx, yEnd);
-      }
+      ctx.moveTo((i === 0 ? -0.45 : 0.45) * z, 0.12 * z);
+      ctx.lineTo(w.mx * z, (w.ext - w.my) * z);
       ctx.stroke();
     }
 
@@ -878,10 +746,6 @@ export class Renderer {
     ctx.fill();
 
     // 3. Roll cage & tubular frame
-    ctx.strokeStyle = '#94a3b8';
-    ctx.lineWidth = Math.max(2.5, z * 0.085);
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.moveTo(-1.35 * z, -0.35 * z);
     // Top bar matches the physics roof points (top edge at 1.42, above the helmet)
@@ -891,10 +755,19 @@ export class Renderer {
     // Cross brace
     ctx.moveTo(-0.88 * z, -1.38 * z);
     ctx.lineTo(-0.55 * z, -0.25 * z);
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = Math.max(3.5, z * 0.115);
+    ctx.stroke();
+    ctx.strokeStyle = '#a9b6c8';
+    ctx.lineWidth = Math.max(2, z * 0.07);
     ctx.stroke();
 
-    // 4. Exhaust & Turbo Thruster Nozzle at rear
-    ctx.fillStyle = '#475569';
+    // 4. Exhaust & Turbo Thruster Nozzle at rear, flame first so it comes out from inside
+    this.drawTurboFlame(ctx, z);
+
+    ctx.fillStyle = '#64748b';
     ctx.strokeStyle = '#1e293b';
     ctx.lineWidth = 1.5;
     // Exhaust pipe
@@ -904,7 +777,7 @@ export class Renderer {
     ctx.stroke();
 
     // Turbo thruster cone
-    ctx.fillStyle = car.turboActive ? '#38bdf8' : '#334155';
+    ctx.fillStyle = car.turboActive ? '#f59e0b' : '#475569';
     ctx.beginPath();
     ctx.moveTo(-1.55 * z, -0.45 * z);
     ctx.lineTo(-1.88 * z, -0.52 * z);
@@ -914,15 +787,15 @@ export class Renderer {
     ctx.fill();
     ctx.stroke();
 
-    // 5. Sleek off-road buggy body shell
-    const bodyGrad = ctx.createLinearGradient(0, -0.55 * z, 0, 0.25 * z);
-    bodyGrad.addColorStop(0, '#334155');
-    bodyGrad.addColorStop(0.55, '#1e293b');
-    bodyGrad.addColorStop(1, '#0f172a');
+    // 5. Sleek off-road buggy body shell in light silver
+    const bodyGrad = ctx.createLinearGradient(0, -0.5 * z, 0, 0.18 * z);
+    bodyGrad.addColorStop(0, '#e2e8f0');
+    bodyGrad.addColorStop(0.5, '#a3b1c5');
+    bodyGrad.addColorStop(1, '#4d5d76');
 
     ctx.fillStyle = bodyGrad;
-    ctx.strokeStyle = '#64748b';
-    ctx.lineWidth = Math.max(1.5, z * 0.045);
+    ctx.strokeStyle = '#162033';
+    ctx.lineWidth = Math.max(1.5, z * 0.05);
     ctx.beginPath();
     ctx.moveTo(-1.68 * z, -0.05 * z);
     ctx.lineTo(-1.58 * z, -0.46 * z);
@@ -948,6 +821,21 @@ export class Renderer {
     ctx.closePath();
     ctx.fill();
 
+    // Stage-coloured rim light along the upper edges
+    ctx.strokeStyle = rim;
+    ctx.lineWidth = Math.max(1.3, z * 0.042);
+    ctx.beginPath();
+    ctx.moveTo(-1.55 * z, -0.475 * z);
+    ctx.lineTo(-0.82 * z, -0.515 * z);
+    ctx.lineTo(-0.61 * z, -0.255 * z);
+    ctx.lineTo(0.42 * z, -0.255 * z);
+    ctx.lineTo(0.78 * z, -0.475 * z);
+    ctx.lineTo(1.65 * z, -0.335 * z);
+    ctx.moveTo(-0.86 * z, -1.415 * z);
+    ctx.lineTo(0.44 * z, -1.415 * z);
+    ctx.lineTo(0.72 * z, -0.86 * z);
+    ctx.stroke();
+
     // Headlight lens
     ctx.fillStyle = '#fef08a';
     ctx.beginPath();
@@ -962,98 +850,204 @@ export class Renderer {
     ctx.lineTo(1.84 * z, -0.02 * z);
     ctx.stroke();
 
-    // 6. Rotating knobby tires (drawn on top of suspension struts)
+    // 6. Wheels, then the coilovers in front of them
     const wheelR = VEHICLE_SPEC.wheelRadius * z;
+    const blurEase = 1 - Math.exp(-dt * 14);
     for (let i = 0; i < car.wheels.length; i++) {
       const w = car.wheels[i];
-      const hubX = w.mx * z;
-      const hubY = -w.my * z + w.ext * z;
-      this.drawWheel(ctx, hubX, hubY, wheelR, w.rot);
+      const spin = carFrozen ? 0 : Math.abs(w.spin);
+      const target = smooth01((spin - WHEEL_BLUR_START) / (WHEEL_BLUR_FULL - WHEEL_BLUR_START));
+      this.wheelBlur[i] += (target - this.wheelBlur[i]) * blurEase;
+      this.drawWheel(ctx, w.mx * z, (w.ext - w.my) * z, wheelR, w.rot, this.wheelBlur[i], car.angle);
+    }
+    for (let i = 0; i < car.wheels.length; i++) {
+      const w = car.wheels[i];
+      const towerX = Math.sign(w.mx) * 1.05 * z;
+      this.drawCoilover(ctx, towerX, -0.38 * z, w.mx * z, (w.ext - w.my) * z, z);
     }
 
     ctx.restore();
   }
 
-  drawWheel(ctx, x, y, r, rot) {
+  // Layered flame at the turbo nozzle, flickering in length and width
+  drawTurboFlame(ctx, z) {
+    const level = this.turboLevel;
+    if (level < 0.03) return;
+    const t = this.fxTime;
+    const wild = this.reducedMotion ? 0.25 : 1;
+    const flickA = 1 + wild * (0.16 * Math.sin(t * 61) + 0.1 * Math.sin(t * 97 + 1));
+    const flickB = 1 + wild * (0.18 * Math.sin(t * 83 + 2) + 0.1 * Math.sin(t * 127));
+    const x = -1.8 * z;
+    const y = -0.4 * z;
+
+    ctx.globalAlpha = Math.min(1, level * 1.2);
+    const outerL = 2.1 * z * level * flickA;
+    const outerH = 0.62 * z * (0.7 + 0.3 * flickB);
+    ctx.drawImage(this.flameOuter, x - outerL, y - outerH / 2, outerL, outerH);
+    const coreL = 1.15 * z * level * flickB;
+    const coreH = 0.32 * z * (0.7 + 0.3 * flickA);
+    ctx.drawImage(this.flameCore, x - coreL, y - coreH / 2, coreL, coreH);
+    ctx.globalAlpha = 1;
+  }
+
+  // blur: 0 sharp .. 1 fully motion-blurred. The backing and highlight don't rotate.
+  drawWheel(ctx, x, y, r, rot, blur, carAngle) {
+    const { backing, sharp, blurred, shine } = this.wheelSprites;
+    const half = r * WHEEL_SPRITE_SCALE;
+    const size = half * 2;
+
     ctx.save();
     ctx.translate(x, y);
+    ctx.drawImage(backing, -half, -half, size, size);
+
     // Positive forward spin rotates clockwise visually (rolling right)
+    ctx.save();
     ctx.rotate(rot);
-
-    // Outer knobby tire treads
-    const lugs = 12;
-    ctx.fillStyle = '#0f172a';
-    for (let i = 0; i < lugs; i++) {
-      const a = (i / lugs) * Math.PI * 2;
-      ctx.save();
-      ctx.rotate(a);
-      ctx.fillRect(-r * 0.14, -r * 1.07, r * 0.28, r * 0.18);
-      ctx.restore();
+    if (blur < 0.99) {
+      ctx.globalAlpha = 1 - blur;
+      ctx.drawImage(sharp, -half, -half, size, size);
     }
+    if (blur > 0.01) {
+      ctx.globalAlpha = blur;
+      ctx.drawImage(blurred, -half, -half, size, size);
+    }
+    ctx.restore();
 
-    // Tire sidewall
-    ctx.fillStyle = '#1e293b';
-    ctx.strokeStyle = '#020617';
-    ctx.lineWidth = Math.max(1.5, r * 0.08);
-    ctx.beginPath();
-    ctx.arc(0, 0, r, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+    // Highlight stays fixed relative to the world, not the car
+    ctx.rotate(carAngle);
+    ctx.drawImage(shine, -half, -half, size, size);
+    ctx.restore();
+  }
 
-    // Sidewall accent ring
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
-    ctx.lineWidth = Math.max(1, r * 0.05);
-    ctx.beginPath();
-    ctx.arc(0, 0, r * 0.78, 0, Math.PI * 2);
-    ctx.stroke();
+  // Shock from body tower (tx, ty) to wheel hub (hx, hy); its length shows suspension travel
+  drawCoilover(ctx, tx, ty, hx, hy, z) {
+    const dx = hx - tx;
+    const dy = hy - ty;
+    const len = Math.hypot(dx, dy);
+    const coils = 6;
+    const coilTop = 0.07 * z;
+    const pitch = (len - 0.17 * z - coilTop) / coils;
+    const half = 0.135 * z;
 
-    // Alloy rim
-    ctx.fillStyle = '#cbd5e1';
-    ctx.beginPath();
-    ctx.arc(0, 0, r * 0.56, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Inner dark dish
-    ctx.fillStyle = '#334155';
-    ctx.beginPath();
-    ctx.arc(0, 0, r * 0.44, 0, Math.PI * 2);
-    ctx.fill();
-
-    // 5 bright alloy spokes (makes rotation unmistakable)
-    ctx.strokeStyle = '#f1f5f9';
-    ctx.lineWidth = Math.max(2, r * 0.12);
+    ctx.save();
+    ctx.translate(tx, ty);
+    ctx.rotate(Math.atan2(dy, dx) - Math.PI / 2); // local +y now points at the hub
     ctx.lineCap = 'round';
-    for (let i = 0; i < 5; i++) {
-      const a = (i / 5) * Math.PI * 2;
+
+    // Far side of the coil
+    ctx.strokeStyle = '#9a3412';
+    ctx.lineWidth = Math.max(1.4, z * 0.05);
+    ctx.beginPath();
+    for (let c = 0; c < coils; c++) {
+      ctx.moveTo(half, coilTop + c * pitch);
+      ctx.lineTo(-half, coilTop + (c + 0.5) * pitch);
+    }
+    ctx.stroke();
+
+    // Chrome shaft
+    ctx.beginPath();
+    ctx.moveTo(0, 0.3 * z);
+    ctx.lineTo(0, len);
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = Math.max(2.6, z * 0.1);
+    ctx.stroke();
+    ctx.strokeStyle = '#f1f5f9';
+    ctx.lineWidth = Math.max(1.4, z * 0.055);
+    ctx.stroke();
+
+    // Damper body
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(-0.08 * z, 0, 0.16 * z, 0.38 * z);
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(0.02 * z, 0.02 * z, 0.03 * z, 0.34 * z);
+
+    // Near side of the coil
+    ctx.strokeStyle = '#ffa733';
+    ctx.lineWidth = Math.max(1.8, z * 0.062);
+    ctx.beginPath();
+    for (let c = 0; c < coils; c++) {
+      ctx.moveTo(-half, coilTop + (c + 0.5) * pitch);
+      ctx.lineTo(half, coilTop + (c + 1) * pitch);
+    }
+    ctx.stroke();
+
+    // Spring perches
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = Math.max(1.6, z * 0.055);
+    ctx.beginPath();
+    ctx.moveTo(-half * 1.1, coilTop - 0.03 * z);
+    ctx.lineTo(half * 1.1, coilTop - 0.03 * z);
+    ctx.moveTo(-half * 1.1, len - 0.14 * z);
+    ctx.lineTo(half * 1.1, len - 0.14 * z);
+    ctx.stroke();
+
+    // Mount bolts
+    ctx.fillStyle = '#e2e8f0';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = Math.max(1, z * 0.03);
+    for (const by of [0, len]) {
       ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.lineTo(Math.cos(a) * r * 0.48, Math.sin(a) * r * 0.48);
+      ctx.arc(0, by, 0.065 * z, 0, Math.PI * 2);
+      ctx.fill();
       ctx.stroke();
     }
-
-    // Center hub cap with SatsLab orange bolt
-    ctx.fillStyle = '#f7931a';
-    ctx.beginPath();
-    ctx.arc(0, 0, r * 0.18, 0, Math.PI * 2);
-    ctx.fill();
-
     ctx.restore();
+  }
+
+  // ---------- Screen-space effects ----------
+
+  // Thin streaks along the top and bottom edges only, clear of the driving line
+  drawSpeedStreaks(ctx) {
+    const level = this.streakLevel;
+    if (level < 0.02 || this.reducedMotion) return;
+    const { width: w, height: h } = this;
+
+    ctx.fillStyle = '#ffffff';
+    for (let i = 0; i < STREAK_COUNT; i++) {
+      const cycle = this.fxTime * (1.5 + detRand(i, 811) * 1.3) + detRand(i, 821);
+      const n = Math.floor(cycle);
+      const u = cycle - n;
+      const roll = detRand(n * 16 + i, 823);
+      const y = i % 2 === 0 ? h * (0.02 + roll * 0.2) : h * (0.84 + roll * 0.14);
+      const len = w * (0.1 + detRand(n * 16 + i, 827) * 0.14) * (0.6 + 0.4 * level);
+      const x = w - u * (w + len);
+      const thick = 1 + detRand(i, 829) * 1.4;
+      ctx.globalAlpha = level * (0.1 + 0.16 * detRand(n * 16 + i, 831));
+      // Tapered: pointed at the trailing end
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + len, y + thick / 2);
+      ctx.lineTo(x, y + thick);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
   }
 
   drawPopups(ctx, shakeX, shakeY) {
+    const { width: w, height: h } = this;
     for (let i = 0; i < this.popups.length; i++) {
       const p = this.popups[i];
       const frac = clamp(p.life / p.maxLife, 0, 1);
       const sp = this.worldToScreen(p.x, p.y, shakeX, shakeY);
       const scale = frac > 0.85 ? 0.85 + ((1 - frac) / 0.15) * 0.3 : 1.0;
 
+      ctx.font = `800 ${p.size}px system-ui, -apple-system, sans-serif`;
+      if (!p.halfW) p.halfW = ctx.measureText(p.text).width / 2 + 4;
+
+      // Stay fully on screen and clear of the HUD (clamp favours the left / top edge if tiny)
+      const minX = POPUP_MARGIN.side + p.halfW * 1.15;
+      const minY = Math.min(POPUP_MARGIN.top, h * 0.25);
+      const x = Math.max(minX, Math.min(sp.x, w - minX));
+      const y = Math.max(minY, Math.min(sp.y, h - Math.min(POPUP_MARGIN.bottom, h * 0.25)));
+
       ctx.save();
-      ctx.translate(sp.x, sp.y);
+      ctx.translate(x, y);
       ctx.scale(scale, scale);
       ctx.globalAlpha = clamp(frac * 1.5, 0, 1);
-      ctx.font = `800 ${p.size || 19}px system-ui, -apple-system, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
+      ctx.lineJoin = 'round';
       ctx.lineWidth = 4;
       ctx.strokeStyle = 'rgba(2, 6, 23, 0.88)';
       ctx.strokeText(p.text, 0, 0);

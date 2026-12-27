@@ -29,13 +29,22 @@
       </div>
 
       <div class="hud-top-right">
-        <div id="hudFuelHint" class="hud-fuel-hint hidden">NEXT FUEL <span id="hudFuelDist">0m</span></div>
         <div class="hud-actions">
           <button id="btnMute" class="icon-btn" type="button" title="Mute / Unmute (M)">SFX ON</button>
-          <button id="btnRestartHud" class="icon-btn" type="button" title="Restart (R)">R</button>
+          <button id="btnRestartHud" class="icon-btn" type="button" title="Restart (R)"><span class="btn-key-badge">R</span>Restart</button>
           <button id="btnPauseHud" class="icon-btn" type="button" title="Pause (P / Esc)">PAUSE</button>
         </div>
       </div>
+    </div>
+
+    <!-- Fuel badge at the right edge, level with the road ahead -->
+    <div id="hudFuelHint" class="hud-fuel-hint hidden">
+      <span class="fuel-hint-icon" aria-hidden="true">F</span>
+      <span class="fuel-hint-text">
+        <span id="hudFuelHintLabel" class="fuel-hint-label">NEXT FUEL</span>
+        <span id="hudFuelDist" class="fuel-hint-dist">0m</span>
+      </span>
+      <span class="fuel-hint-arrow" aria-hidden="true"></span>
     </div>
 
     <div class="hud-bottom">
@@ -45,7 +54,7 @@
             <span class="gauge-label">FUEL</span>
             <span id="hudFuelPct" class="gauge-val">100%</span>
           </div>
-          <div class="gauge-track">
+          <div class="gauge-track fuel-track">
             <div id="hudFuelBar" class="gauge-fill fuel-fill"></div>
           </div>
         </div>

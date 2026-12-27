@@ -5,6 +5,7 @@ import { Terrain } from './terrain.js';
 import { ParticleSystem } from './particles.js';
 import { GameSimulation, FIXED_DT, wrapAngle } from './physics.js';
 import { Renderer } from './renderer.js';
+import { makeStagePreview } from './scenery.js';
 import { AudioEngine } from './audio.js';
 import {
   getStageBest,
@@ -31,6 +32,7 @@ const els = {
   hudCoins: document.getElementById('hudCoins'),
   hudScore: document.getElementById('hudScore'),
   hudFuelHint: document.getElementById('hudFuelHint'),
+  hudFuelHintLabel: document.getElementById('hudFuelHintLabel'),
   hudFuelDist: document.getElementById('hudFuelDist'),
   hudFuelPct: document.getElementById('hudFuelPct'),
   hudFuelBar: document.getElementById('hudFuelBar'),
@@ -142,6 +144,7 @@ function commitRunResult() {
 function createStageWorld(stage) {
   currentStage = stage;
   particles.clear();
+  particles.exhaustColor = stage.palette.exhaust;
   terrain = new Terrain(stage);
   stageBestAtStart = getStageBest(stage.id);
   beatBestNotified = false;
@@ -222,6 +225,20 @@ function showGameOverScreen(reason, isCrash) {
   audio.silence();
 }
 
+// Stage card scenes are drawn once, then the same canvas is reused each time the menu is rebuilt
+const stagePreviews = new Map();
+
+function getStagePreview(stage) {
+  let preview = stagePreviews.get(stage.id);
+  if (!preview) {
+    preview = makeStagePreview(stage);
+    preview.className = 'stage-preview';
+    preview.setAttribute('aria-hidden', 'true');
+    stagePreviews.set(stage.id, preview);
+  }
+  return preview;
+}
+
 function buildStageCards() {
   const bests = getAllStageBests();
   els.stageGrid.innerHTML = '';
@@ -233,9 +250,6 @@ function buildStageCards() {
     card.className = `stage-card${idx === selectedStageIndex ? ' selected' : ''}`;
     card.style.setProperty('--stage-accent', stage.accent);
     card.dataset.index = String(idx);
-
-    const p = stage.palette;
-    const swatchBg = `linear-gradient(180deg, ${p.skyTop} 0%, ${p.skyMid} 52%, ${p.surfaceTop} 53%, ${p.soilTop} 100%)`;
 
     card.innerHTML = `
       <div class="stage-swatch">
@@ -253,8 +267,7 @@ function buildStageCards() {
       </div>
     `;
 
-    // Set via CSSOM (not a style attribute) so the strict CSP style-src 'self' allows it.
-    card.querySelector('.stage-swatch').style.background = swatchBg;
+    card.querySelector('.stage-swatch').prepend(getStagePreview(stage));
 
     card.addEventListener('click', () => {
       audio.unlock();
@@ -419,17 +432,20 @@ function updateHud() {
   els.hudFuelBar.classList.toggle('warn', sim.fuel <= 40 && sim.fuel > 22);
   els.hudFuelBar.classList.toggle('critical', sim.fuel <= 22);
 
-  // Next fuel distance indicator when fuel is below 42%
-  if (sim.fuel <= 42 && !sim.finished) {
-    const nextFuel = terrain.getNextFuelDistance(sim.car.x);
+  // Fuel badge beside the driving line below 42%: arrow + distance to the next canister. Once the
+  // tank is critical it pulses, and shows even when no canister is known ahead.
+  const critical = sim.fuel <= 22;
+  const nextFuel =
+    sim.fuel <= 42 && !sim.finished ? terrain.getNextFuelDistance(sim.car.x) : null;
+  const showHint = !sim.finished && (nextFuel !== null || critical);
+  els.hudFuelHint.classList.toggle('hidden', !showHint);
+  if (showHint) {
+    els.hudFuelHint.classList.toggle('critical', critical);
+    els.hudFuelHint.classList.toggle('no-target', nextFuel === null);
+    setHudText(els.hudFuelHintLabel, critical ? 'LOW FUEL' : 'NEXT FUEL');
     if (nextFuel !== null) {
       setHudText(els.hudFuelDist, `${Math.max(1, Math.round(nextFuel))}m`);
-      els.hudFuelHint.classList.remove('hidden');
-    } else {
-      els.hudFuelHint.classList.add('hidden');
     }
-  } else {
-    els.hudFuelHint.classList.add('hidden');
   }
 
   // Boost gauge
@@ -629,7 +645,7 @@ function frame(now) {
     }
 
     const alpha = accumulator / FIXED_DT;
-    renderer.render(sim, alpha, clampedDt, false);
+    renderer.render(sim, alpha, clampedDt);
 
     if (state === 'playing') {
       updateHud();
@@ -648,12 +664,15 @@ function frame(now) {
   } else if (state === 'menu') {
     // Keep vehicle gently resting on spawn pad with subtle idle time for clouds/stars/coins
     sim.time += clampedDt;
-    renderer.render(sim, 1, clampedDt, true);
+    renderer.render(sim, 1, clampedDt, { isMenu: true });
+  } else if (state === 'gameover') {
+    // Car and simulation stay frozen while sparks, dust, popups and the crash shake play out
+    sim.decayShake(clampedDt);
+    particles.update(clampedDt, currentStage.gravity);
+    renderer.render(sim, accumulator / FIXED_DT, clampedDt, { carFrozen: true });
   } else {
-    // Paused or Game Over: freeze simulation, keep crisp canvas rendered.
-    // Paused shows no shake; game over lets the crash shake settle.
-    if (state === 'gameover') sim.decayShake(clampedDt);
-    renderer.render(sim, accumulator / FIXED_DT, 0, false, state === 'gameover');
+    // Paused: truly frozen, but keep the canvas rendered crisply (e.g. across resizes)
+    renderer.render(sim, accumulator / FIXED_DT, 0, { allowShake: false });
   }
 
   requestAnimationFrame(frame);

@@ -241,6 +241,7 @@ export class GameSimulation {
         my: w.my,
         ext: p.wheels[i].ext + (w.ext - p.wheels[i].ext) * t,
         rot: p.wheels[i].rot + (w.rot - p.wheels[i].rot) * t,
+        spin: w.spin, // rad/s, for the renderer's wheel motion blur
         grounded: w.grounded,
       })),
     };
