@@ -17,6 +17,14 @@ export class AudioEngine {
     this.turboFilter = null;
     this.turboWhineOsc = null;
     this.noiseBuffer = null;
+
+    this.engineOsc3 = null;
+    this.engineOsc4 = null;
+    this.slipGain = null;
+    this.slipFilter = null;
+    this.windGain = null;
+    this.windFilter = null;
+    this.nextLowFuelBeepAt = 0;
   }
 
   unlock() {
@@ -74,8 +82,35 @@ export class AudioEngine {
       this.engineFilter.connect(this.engineGain);
       this.engineGain.connect(this.masterGain);
 
+      // Upper harmonics (2x + 3x) bypass the lowpass through a mid-range bandpass, so the engine
+      // stays audible on laptop speakers that cannot reproduce the fundamental
+      const midFilter = ctx.createBiquadFilter();
+      midFilter.type = 'bandpass';
+      midFilter.frequency.value = 520;
+      midFilter.Q.value = 0.5;
+      midFilter.connect(this.engineGain);
+
+      this.engineOsc3 = ctx.createOscillator();
+      this.engineOsc3.type = 'square';
+      this.engineOsc3.frequency.value = 104;
+      const osc3Gain = ctx.createGain();
+      osc3Gain.gain.value = 0.3;
+      this.engineOsc3.connect(osc3Gain);
+      osc3Gain.connect(midFilter);
+
+      this.engineOsc4 = ctx.createOscillator();
+      this.engineOsc4.type = 'sawtooth';
+      this.engineOsc4.frequency.value = 156;
+      this.engineOsc4.detune.value = 9; // slight beating so it sounds less like an organ
+      const osc4Gain = ctx.createGain();
+      osc4Gain.gain.value = 0.2;
+      this.engineOsc4.connect(osc4Gain);
+      osc4Gain.connect(midFilter);
+
       this.engineOsc1.start();
       this.engineOsc2.start();
+      this.engineOsc3.start();
+      this.engineOsc4.start();
 
       // Continuous turbo jet synthesizer: filtered noise + turbine whine
       const noiseSrc = ctx.createBufferSource();
@@ -101,6 +136,27 @@ export class AudioEngine {
       this.turboWhineOsc.connect(whineGain);
       whineGain.connect(this.turboGain);
       this.turboGain.connect(this.masterGain);
+
+      // Tire slip scrub and airborne wind whoosh share the same looping noise source
+      this.slipFilter = ctx.createBiquadFilter();
+      this.slipFilter.type = 'bandpass';
+      this.slipFilter.frequency.value = 800;
+      this.slipFilter.Q.value = 0.9;
+      this.slipGain = ctx.createGain();
+      this.slipGain.gain.value = 0;
+      noiseSrc.connect(this.slipFilter);
+      this.slipFilter.connect(this.slipGain);
+      this.slipGain.connect(this.masterGain);
+
+      this.windFilter = ctx.createBiquadFilter();
+      this.windFilter.type = 'bandpass';
+      this.windFilter.frequency.value = 400;
+      this.windFilter.Q.value = 0.6;
+      this.windGain = ctx.createGain();
+      this.windGain.gain.value = 0;
+      noiseSrc.connect(this.windFilter);
+      this.windFilter.connect(this.windGain);
+      this.windGain.connect(this.masterGain);
 
       noiseSrc.start();
       this.turboWhineOsc.start();
@@ -128,9 +184,46 @@ export class AudioEngine {
     return this.muted;
   }
 
-  updateContinuous({ active, rpm, throttle, turbo, hasFuel }) {
+  // Fade out every continuous layer (pause, menu, game over)
+  silence() {
+    this.updateContinuous({ active: false });
+  }
+
+  updateContinuous({
+    active,
+    rpm = 0,
+    throttle = 0,
+    turbo = false,
+    hasFuel = false,
+    slip = 0,
+    speed = 0,
+    airborne = false,
+    fuel = 100,
+  }) {
     if (!this.unlocked || !this.ctx || !this.engineGain) return;
     const now = this.ctx.currentTime;
+    const audible = active && !this.muted;
+
+    // Tire slip: full-throttle driving always slips a few m/s, so only the excess is heard
+    const slipAmt = audible ? Math.max(0, Math.min(1, (slip - 4) / 16)) : 0;
+    this.slipGain.gain.setTargetAtTime(slipAmt * 0.13, now, 0.05);
+    this.slipFilter.frequency.setTargetAtTime(650 + slipAmt * 750, now, 0.06);
+
+    // Wind: mostly while airborne, with a faint rush at high ground speed
+    let windAmt = 0;
+    if (audible) {
+      windAmt = airborne
+        ? Math.max(0, Math.min(1, (speed - 4) / 24))
+        : Math.max(0, Math.min(0.3, (speed - 18) / 60));
+    }
+    this.windGain.gain.setTargetAtTime(windAmt * 0.2, now, 0.14);
+    this.windFilter.frequency.setTargetAtTime(320 + Math.min(1, speed / 35) * 620, now, 0.14);
+
+    // Low-fuel warning, faster when nearly dry
+    if (audible && hasFuel && fuel < 25 && now >= this.nextLowFuelBeepAt) {
+      this.nextLowFuelBeepAt = now + (fuel < 10 ? 0.55 : 1.2);
+      this.playLowFuelBeep();
+    }
 
     if (!active || !hasFuel || this.muted) {
       this.engineGain.gain.setTargetAtTime(0, now, 0.05);
@@ -142,11 +235,13 @@ export class AudioEngine {
     const baseFreq = 46 + clampedRpm * 135 + (turbo ? 24 : 0);
     this.engineOsc1.frequency.setTargetAtTime(baseFreq, now, 0.035);
     this.engineOsc2.frequency.setTargetAtTime(baseFreq * 0.5, now, 0.035);
+    this.engineOsc3.frequency.setTargetAtTime(baseFreq * 2, now, 0.035);
+    this.engineOsc4.frequency.setTargetAtTime(baseFreq * 3, now, 0.035);
 
-    const cutoff = 210 + clampedRpm * 520 + (throttle ? 340 : 0) + (turbo ? 420 : 0);
+    const cutoff = 300 + clampedRpm * 800 + (throttle ? 400 : 0) + (turbo ? 420 : 0);
     this.engineFilter.frequency.setTargetAtTime(cutoff, now, 0.04);
 
-    const engVol = 0.11 + clampedRpm * 0.1 + (throttle ? 0.06 : 0);
+    const engVol = 0.09 + clampedRpm * 0.09 + (throttle ? 0.05 : 0);
     this.engineGain.gain.setTargetAtTime(engVol, now, 0.04);
 
     if (turbo) {
@@ -276,6 +371,83 @@ export class AudioEngine {
       noise.start(now);
       noise.stop(now + 0.4);
     }
+  }
+
+  // Wheel touchdown thud (strength 0..1)
+  playLanding(strength = 0.5) {
+    if (!this.unlocked || !this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    const s = Math.max(0, Math.min(1, strength));
+
+    const osc = this.ctx.createOscillator();
+    const oscGain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(150 - s * 35, now);
+    osc.frequency.exponentialRampToValueAtTime(46, now + 0.14);
+    oscGain.gain.setValueAtTime(0.14 + s * 0.36, now);
+    oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+    osc.connect(oscGain);
+    oscGain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.2);
+
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 420 + s * 700;
+    const nGain = this.ctx.createGain();
+    nGain.gain.setValueAtTime(0.08 + s * 0.24, now);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+    noise.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(this.masterGain);
+    noise.start(now, Math.random());
+    noise.stop(now + 0.17);
+  }
+
+  playLowFuelBeep() {
+    if (!this.unlocked || !this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'square';
+    osc.frequency.value = 932;
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.07, now + 0.008);
+    gain.gain.setValueAtTime(0.07, now + 0.07);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.12);
+  }
+
+  // Engine coughing out as the tank runs dry: slowing, weakening pulses
+  playSputter() {
+    if (!this.unlocked || !this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    const offsets = [0, 0.1, 0.23, 0.4, 0.62];
+
+    offsets.forEach((offset, idx) => {
+      const t = now + offset;
+      const osc = this.ctx.createOscillator();
+      const filter = this.ctx.createBiquadFilter();
+      const gain = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(120 - idx * 13, t);
+      osc.frequency.exponentialRampToValueAtTime(48, t + 0.09);
+      filter.type = 'lowpass';
+      filter.frequency.value = 900 - idx * 110;
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(0.26 - idx * 0.04, t + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.1);
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(t);
+      osc.stop(t + 0.12);
+    });
   }
 
   playClick() {

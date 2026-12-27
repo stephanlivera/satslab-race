@@ -1,9 +1,9 @@
 // SatsLab Hill Climb — Main entry point, fixed-timestep loop, input handling, UI, and debug hook
 
-import { STAGES, getStageById } from './stages.js';
+import { STAGES } from './stages.js';
 import { Terrain } from './terrain.js';
 import { ParticleSystem } from './particles.js';
-import { GameSimulation, FIXED_DT } from './physics.js';
+import { GameSimulation, FIXED_DT, wrapAngle } from './physics.js';
 import { Renderer } from './renderer.js';
 import { AudioEngine } from './audio.js';
 import {
@@ -23,6 +23,7 @@ const audio = new AudioEngine(getSavedMuted());
 
 // UI elements
 const els = {
+  srAnnouncer: document.getElementById('srAnnouncer'),
   hud: document.getElementById('hud'),
   hudStageName: document.getElementById('hudStageName'),
   hudBestDist: document.getElementById('hudBestDist'),
@@ -81,23 +82,61 @@ let stageBestAtStart = { bestDistance: 0, bestScore: 0 };
 let beatBestNotified = false;
 let gameOverDelayTimer = 0;
 let pendingGameOverInfo = null;
+let runUnrecorded = false; // true from run start until its result has been saved (once)
+let gameOverShownAt = 0;
+const GAME_OVER_GRACE_MS = 300; // ignore Space/Enter taps meant for the run that just ended
 
 // Fixed-timestep accumulator
 let accumulator = 0;
 let lastFrameTime = performance.now();
 let currentFps = 60;
 
-// Active keyboard inputs
+// Keyboard inputs. Physical keys are tracked individually, so releasing D while ArrowRight is
+// still down keeps the gas on.
+const KEY_ACTIONS = {
+  KeyD: 'gas',
+  ArrowRight: 'gas',
+  KeyA: 'brake',
+  ArrowLeft: 'brake',
+  Space: 'turbo',
+  ShiftLeft: 'turbo',
+  ShiftRight: 'turbo',
+};
+const heldKeys = new Set();
 const keys = {
   gas: false,
   brake: false,
   turbo: false,
 };
 
+function refreshInputs() {
+  keys.gas = keys.brake = keys.turbo = false;
+  for (const code of heldKeys) keys[KEY_ACTIONS[code]] = true;
+}
+
 function clearInputs() {
-  keys.gas = false;
-  keys.brake = false;
-  keys.turbo = false;
+  heldKeys.clear();
+  refreshInputs();
+}
+
+// Drop held turbo keys only: turbo then needs a fresh press, while gas/brake carry over
+function disarmTurbo() {
+  for (const code of heldKeys) {
+    if (KEY_ACTIONS[code] === 'turbo') heldKeys.delete(code);
+  }
+  refreshInputs();
+}
+
+// Rare, meaningful events for screen readers (the HUD itself is not a live region)
+function announce(text) {
+  els.srAnnouncer.textContent = text;
+}
+
+// Save the current run's result. Safe to call from every exit path: records at most once.
+function commitRunResult() {
+  if (!runUnrecorded || !sim) return null;
+  runUnrecorded = false;
+  return recordRunResult(currentStage.id, Math.floor(sim.maxDistance), Math.floor(sim.score));
 }
 
 function createStageWorld(stage) {
@@ -124,6 +163,15 @@ function createStageWorld(stage) {
     },
     onPopup(text, x, y, color) {
       renderer.addPopup(text, x, y, color, 20);
+      announce(text);
+    },
+    onLanding(strength) {
+      audio.playLanding(strength);
+    },
+    onFuelEmpty(x, y) {
+      audio.playSputter();
+      renderer.addPopup('TANK EMPTY - COAST!', x, y, '#ef4444', 20);
+      announce('Tank empty, coasting');
     },
     onGameOver(reason, isCrash) {
       if (isCrash) {
@@ -140,11 +188,16 @@ function createStageWorld(stage) {
 
 function showGameOverScreen(reason, isCrash) {
   state = 'gameover';
-  clearInputs();
+  gameOverShownAt = performance.now();
+  disarmTurbo();
 
   const dist = Math.floor(sim.maxDistance);
   const score = Math.floor(sim.score);
-  const result = recordRunResult(currentStage.id, dist, score);
+  const result = commitRunResult() || {
+    ...getStageBest(currentStage.id),
+    newBestDistance: false,
+    newBestScore: false,
+  };
 
   els.goReasonBadge.textContent = reason.toUpperCase();
   els.goReasonBadge.className = `modal-kicker ${isCrash ? 'danger' : 'warn'}`;
@@ -165,7 +218,8 @@ function showGameOverScreen(reason, isCrash) {
   els.menuOverlay.classList.add('hidden');
   els.gameOverOverlay.classList.remove('hidden');
 
-  audio.updateContinuous({ active: false, rpm: 0, throttle: 0, turbo: false, hasFuel: false });
+  announce(`${reason}. Distance ${dist} meters, score ${score}.`);
+  audio.silence();
 }
 
 function buildStageCards() {
@@ -243,6 +297,8 @@ function selectStage(indexOrId, playSound = true) {
 }
 
 function startRun(stageId = null) {
+  commitRunResult(); // a run abandoned by restarting still counts
+
   if (stageId) {
     const found = STAGES.findIndex((s) => s.id === stageId);
     if (found >= 0) selectedStageIndex = found;
@@ -251,9 +307,10 @@ function startRun(stageId = null) {
   saveLastStage(stage.id);
 
   createStageWorld(stage);
-  clearInputs();
+  disarmTurbo();
   accumulator = 0;
   state = 'playing';
+  runUnrecorded = true;
 
   els.hudStageName.textContent = stage.name;
   els.hudStageName.style.color = stage.accent;
@@ -273,10 +330,11 @@ function restartRun() {
 function pauseGame() {
   if (state !== 'playing') return;
   state = 'paused';
-  clearInputs();
+  disarmTurbo();
   els.pauseStageTitle.textContent = currentStage.name;
   els.pauseOverlay.classList.remove('hidden');
-  audio.updateContinuous({ active: false, rpm: 0, throttle: 0, turbo: false, hasFuel: false });
+  announce('Paused');
+  audio.silence();
 }
 
 function resumeGame() {
@@ -288,10 +346,11 @@ function resumeGame() {
 }
 
 function returnToMenu() {
+  commitRunResult(); // before the stage cards below read the bests
   state = 'menu';
-  clearInputs();
+  disarmTurbo();
   accumulator = 0;
-  audio.updateContinuous({ active: false, rpm: 0, throttle: 0, turbo: false, hasFuel: false });
+  audio.silence();
 
   els.hud.classList.add('hidden');
   els.pauseOverlay.classList.add('hidden');
@@ -314,6 +373,24 @@ function toggleMute() {
   updateMuteButtons();
 }
 
+// HUD writes go through these caches so unchanged values never touch the DOM
+const hudDistanceText = els.hudDistance.firstChild; // text node before the "m" unit span
+const hudCache = new Map();
+
+function setHudText(node, value) {
+  if (hudCache.get(node) === value) return;
+  hudCache.set(node, value);
+  if (node.nodeType === Node.TEXT_NODE) node.nodeValue = value;
+  else node.textContent = value;
+}
+
+function setHudBar(el, pct) {
+  const width = `${Math.max(0, Math.min(100, pct)).toFixed(1)}%`;
+  if (hudCache.get(el) === width) return;
+  hudCache.set(el, width);
+  el.style.width = width;
+}
+
 function updateHud() {
   if (!sim) return;
 
@@ -328,17 +405,17 @@ function updateHud() {
   ) {
     beatBestNotified = true;
     renderer.addPopup('NEW BEST!', sim.car.x, sim.car.y + 2.4, '#fde047');
+    announce('New best distance');
   }
 
-  els.hudDistance.innerHTML = `${dist}<span class="unit">m</span>`;
-  els.hudBestDist.textContent = `BEST ${bestDist}m`;
-  els.hudCoins.textContent = String(sim.coins);
-  els.hudScore.textContent = Math.floor(sim.score).toLocaleString();
+  setHudText(hudDistanceText, String(dist));
+  setHudText(els.hudBestDist, `BEST ${bestDist}m`);
+  setHudText(els.hudCoins, String(sim.coins));
+  setHudText(els.hudScore, Math.floor(sim.score).toLocaleString());
 
   // Fuel gauge
-  const fuelPct = Math.round(sim.fuel);
-  els.hudFuelPct.textContent = `${fuelPct}%`;
-  els.hudFuelBar.style.width = `${Math.max(0, Math.min(100, sim.fuel))}%`;
+  setHudText(els.hudFuelPct, `${Math.round(sim.fuel)}%`);
+  setHudBar(els.hudFuelBar, sim.fuel);
   els.hudFuelBar.classList.toggle('warn', sim.fuel <= 40 && sim.fuel > 22);
   els.hudFuelBar.classList.toggle('critical', sim.fuel <= 22);
 
@@ -346,7 +423,7 @@ function updateHud() {
   if (sim.fuel <= 42 && !sim.finished) {
     const nextFuel = terrain.getNextFuelDistance(sim.car.x);
     if (nextFuel !== null) {
-      els.hudFuelDist.textContent = `${Math.max(1, Math.round(nextFuel))}m`;
+      setHudText(els.hudFuelDist, `${Math.max(1, Math.round(nextFuel))}m`);
       els.hudFuelHint.classList.remove('hidden');
     } else {
       els.hudFuelHint.classList.add('hidden');
@@ -356,22 +433,43 @@ function updateHud() {
   }
 
   // Boost gauge
-  const boostPct = Math.round(sim.boost);
-  els.hudBoostPct.textContent = `${boostPct}%`;
-  els.hudBoostBar.style.width = `${Math.max(0, Math.min(100, sim.boost))}%`;
+  setHudText(els.hudBoostPct, `${Math.round(sim.boost)}%`);
+  setHudBar(els.hudBoostBar, sim.boost);
   els.hudBoostBar.classList.toggle('active', sim.car.turboActive);
 
   // Speed (km/h) & RPM
   const speedKmh = Math.round(Math.hypot(sim.car.vx, sim.car.vy) * 3.6);
-  els.hudSpeed.textContent = String(speedKmh);
-  els.hudRpmBar.style.width = `${Math.round(Math.max(0, Math.min(1, sim.car.rpm)) * 100)}%`;
+  setHudText(els.hudSpeed, String(speedKmh));
+  setHudBar(els.hudRpmBar, Math.round(sim.car.rpm * 100));
 }
 
 // Keyboard controls
+let swallowSpaceUp = false; // buttons click on Space keyup, so a handled Space must eat both
+
 window.addEventListener('keydown', (e) => {
+  // Gas/brake are tracked in every state so a key held across a restart keeps working.
+  // Turbo only arms on a fresh press during play (see below).
+  const action = KEY_ACTIONS[e.code];
+  if (action === 'gas' || action === 'brake') {
+    heldKeys.add(e.code);
+    refreshInputs();
+  }
+
+  if (e.code === 'Enter' || e.code === 'Space') {
+    // Clicked buttons are blurred, so a focused one was reached with Tab: let the browser
+    // activate it, and skip the global shortcut so the press doesn't act twice.
+    const focused = document.activeElement?.closest?.('button, a[href]');
+    if (focused && state !== 'playing') {
+      if (e.repeat && e.code === 'Enter') e.preventDefault(); // held Enter would click repeatedly
+      audio.unlock();
+      return;
+    }
+    e.preventDefault();
+    if (e.code === 'Space') swallowSpaceUp = true;
+  }
+
   // Prevent browser scroll on game keys
   if (
-    e.code === 'Space' ||
     e.code === 'ArrowUp' ||
     e.code === 'ArrowDown' ||
     e.code === 'ArrowLeft' ||
@@ -409,7 +507,9 @@ window.addEventListener('keydown', (e) => {
 
   if (state === 'gameover') {
     if (e.repeat) return;
-    if (e.code === 'Enter' || e.code === 'Space' || e.code === 'KeyR') restartRun();
+    if (e.code === 'Enter' || e.code === 'Space') {
+      if (performance.now() - gameOverShownAt >= GAME_OVER_GRACE_MS) restartRun();
+    } else if (e.code === 'KeyR') restartRun();
     else if (e.code === 'Escape') returnToMenu();
     return;
   }
@@ -424,21 +524,24 @@ window.addEventListener('keydown', (e) => {
       pauseGame();
       return;
     }
-  }
-
-  if (e.code === 'KeyD' || e.code === 'ArrowRight') keys.gas = true;
-  if (e.code === 'KeyA' || e.code === 'ArrowLeft') keys.brake = true;
-  if (e.code === 'Space' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
-    keys.turbo = true;
+    if (action === 'turbo') {
+      heldKeys.add(e.code);
+      refreshInputs();
+    }
   }
 });
 
 window.addEventListener('keyup', (e) => {
-  if (e.code === 'KeyD' || e.code === 'ArrowRight') keys.gas = false;
-  if (e.code === 'KeyA' || e.code === 'ArrowLeft') keys.brake = false;
-  if (e.code === 'Space' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
-    keys.turbo = false;
+  if (e.code === 'Space' && swallowSpaceUp) {
+    swallowSpaceUp = false;
+    e.preventDefault();
   }
+  if (heldKeys.delete(e.code)) refreshInputs();
+});
+
+// Don't leave focus on a clicked button, or the next Space/Enter would press it again
+document.addEventListener('click', (e) => {
+  e.target.closest?.('button')?.blur();
 });
 
 window.addEventListener('blur', () => {
@@ -536,6 +639,10 @@ function frame(now) {
         throttle: sim.car.throttle,
         turbo: sim.car.turboActive,
         hasFuel: sim.fuel > 0,
+        slip: sim.car.slip,
+        speed: Math.hypot(sim.car.vx, sim.car.vy),
+        airborne: sim.car.groundedWheels === 0,
+        fuel: sim.fuel,
       });
     }
   } else if (state === 'menu') {
@@ -543,8 +650,10 @@ function frame(now) {
     sim.time += clampedDt;
     renderer.render(sim, 1, clampedDt, true);
   } else {
-    // Paused or Game Over: freeze simulation, keep crisp canvas rendered
-    renderer.render(sim, accumulator / FIXED_DT, 0, false);
+    // Paused or Game Over: freeze simulation, keep crisp canvas rendered.
+    // Paused shows no shake; game over lets the crash shake settle.
+    if (state === 'gameover') sim.decayShake(clampedDt);
+    renderer.render(sim, accumulator / FIXED_DT, 0, false, state === 'gameover');
   }
 
   requestAnimationFrame(frame);
@@ -569,8 +678,10 @@ window.__game = {
       y: c.y,
       vx: c.vx,
       vy: c.vy,
-      angle: c.angle,
+      angle: c.angle, // cumulative, not wrapped
+      pitch: wrapAngle(c.angle),
       omega: c.omega,
+      wheelSpin: c.wheels.map((w) => w.spin),
       speed: Math.hypot(c.vx, c.vy),
       rpm: c.rpm,
       groundedWheels: c.groundedWheels,

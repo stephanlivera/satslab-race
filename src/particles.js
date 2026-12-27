@@ -54,6 +54,30 @@ export class ParticleSystem {
     }
   }
 
+  // Dust sprayed sideways along the ground when a wheel touches down (strength 0..1)
+  emitLandingDust(x, y, nx, ny, strength, palette) {
+    const count = 4 + Math.round(strength * 10);
+    for (let i = 0; i < count; i++) {
+      const side = i % 2 === 0 ? 1 : -1;
+      const spd = (1.6 + Math.random() * 3.4) * (0.7 + strength);
+      const lift = (0.4 + Math.random() * 1.6) * (0.6 + strength);
+      const size = 0.1 + Math.random() * 0.1 + strength * 0.08;
+      this.spawn({
+        x: x + side * Math.random() * 0.3,
+        y: y + 0.05,
+        vx: ny * side * spd + nx * lift,
+        vy: -nx * side * spd + ny * lift,
+        size,
+        sizeEnd: size * 2.1,
+        life: 0.3 + Math.random() * 0.3 + strength * 0.15,
+        color: Math.random() < 0.8 ? palette.dirtColor : palette.dirtAlt,
+        alpha: 0.4 + strength * 0.2,
+        gravityScale: 0.12,
+        drag: 0.93,
+      });
+    }
+  }
+
   emitExhaust(x, y, vx, vy, throttle) {
     const puffSize = throttle > 0.2 ? 0.14 : 0.09;
     this.spawn({

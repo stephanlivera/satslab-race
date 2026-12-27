@@ -8,7 +8,7 @@ export const VEHICLE_SPEC = {
   mass: 1.0,
   inertia: 1.48,
   wheelRadius: 0.52,
-  wheelInertia: 0.24,
+  wheelInertia: 0.08,
   restLen: 0.86,
   minLen: 0.36,
   springK: 44.0,
@@ -26,16 +26,49 @@ export const VEHICLE_SPEC = {
   hullPoints: [
     { name: 'rearBumper', lx: -1.72, ly: 0.1, r: 0.2, isRoof: false },
     { name: 'frontBumper', lx: 1.76, ly: 0.08, r: 0.2, isRoof: false },
-    { name: 'rearRoof', lx: -0.88, ly: 0.86, r: 0.2, isRoof: true },
-    { name: 'frontRoof', lx: 0.46, ly: 0.82, r: 0.2, isRoof: true },
+    // Roll cage top sits at 1.42, above the helmet top (1.30), so it takes the hit first
+    { name: 'rearRoof', lx: -0.84, ly: 1.22, r: 0.2, isRoof: true },
+    { name: 'frontRoof', lx: 0.4, ly: 1.22, r: 0.2, isRoof: true },
   ],
   driverHead: { lx: -0.22, ly: 1.06, r: 0.24 },
   exhaustLocal: { lx: -1.68, ly: 0.22 },
   turboLocal: { lx: -1.74, ly: 0.36 },
 };
 
+// Powered wheel speeds (rad/s). Gas torque fades out near MAX_WHEEL_SPIN; the wheel itself may
+// roll faster than that (turbo, downhill) up to the numerical limit, without braking the car.
+const MAX_WHEEL_SPIN = 54.0; // ~28 m/s rim speed (~100 km/h)
+const MAX_REVERSE_SPIN = -22.0;
+const WHEEL_SPIN_LIMIT = 200.0; // ~104 m/s
+
+// Head / roof contact is fatal above this closing speed (m/s), or when it lasts this long (s)
+const CRASH_IMPACT_SPEED = 4.5;
+const CRASH_CONTACT_TIME = 0.45;
+
+// Empty tank: the run ends once nearly stopped, or when no new ground is being covered
+const EMPTY_STOP_SPEED = 0.9;
+const EMPTY_STOP_TIME = 0.9;
+const EMPTY_PROGRESS_DIST = 0.5;
+const EMPTY_PROGRESS_TIME = 4.0;
+
+// Landing feedback: ignore short hops and light touches
+const LANDING_MIN_AIR_TIME = 0.15;
+const LANDING_MIN_IMPACT = 2.5;
+
+const SHAKE_DECAY = 3.8; // per second
+
 function clamp(v, min, max) {
   return v < min ? min : v > max ? max : v;
+}
+
+// Wrap to [-PI, PI]
+export function wrapAngle(a) {
+  return Math.atan2(Math.sin(a), Math.cos(a));
+}
+
+// 0 (barely noticeable) .. 1 (14 m/s slam)
+function landingStrength(impactSpeed) {
+  return clamp((impactSpeed - LANDING_MIN_IMPACT) / 11.5, 0, 1);
 }
 
 export function localToWorld(x, y, angle, lx, ly) {
@@ -72,6 +105,7 @@ export class GameSimulation {
       brake: 0,
       turboActive: false,
       groundedWheels: 0,
+      slip: 0, // largest tire slip speed (m/s) among grounded wheels
       headBobX: 0,
       headBobY: 0,
       headBobVx: 0,
@@ -83,6 +117,7 @@ export class GameSimulation {
         rot: 0, // visual angle rad
         grounded: false,
         slip: 0,
+        airTime: 0,
         normalForce: 0,
         contactX: START_X + spec.mx,
         contactY: startH,
@@ -111,7 +146,10 @@ export class GameSimulation {
     this.airAngleAccum = 0;
     this.airFlipCombo = 0;
     this.upsideDownTimer = 0;
-    this.outOfFuelTimer = 0;
+    this.hullContactTimer = 0; // > 0 while the hull touched ground very recently
+    this.roofContactTimer = 0;
+    this.roofContactGrace = 0;
+    this.resetEmptyTank();
     this.lowFuelWarned = false;
     this.coinComboCount = 0;
     this.coinComboTimer = 0;
@@ -127,6 +165,48 @@ export class GameSimulation {
     this.outOfFuel = false;
     this.finished = false;
     this.gameOverReason = '';
+  }
+
+  resetEmptyTank() {
+    this.tankEmpty = false;
+    this.emptyStillTimer = 0;
+    this.emptyNoProgressTimer = 0;
+    this.emptyBestX = 0;
+  }
+
+  // Coast on an empty tank until the car has (nearly) stopped or stops gaining ground
+  updateEmptyTank(dt) {
+    const c = this.car;
+    if (!this.tankEmpty) {
+      this.tankEmpty = true;
+      this.emptyBestX = c.x;
+      this.callbacks.onFuelEmpty?.(c.x, c.y + 2.0);
+    }
+
+    const touching = c.groundedWheels > 0 || this.hullContactTimer > 0;
+    const still = touching && Math.hypot(c.vx, c.vy) < EMPTY_STOP_SPEED;
+    this.emptyStillTimer = still ? this.emptyStillTimer + dt : 0;
+
+    if (c.x > this.emptyBestX + EMPTY_PROGRESS_DIST) {
+      this.emptyBestX = c.x;
+      this.emptyNoProgressTimer = 0;
+    } else {
+      this.emptyNoProgressTimer += dt;
+    }
+
+    if (
+      this.emptyStillTimer > EMPTY_STOP_TIME ||
+      this.emptyNoProgressTimer > EMPTY_PROGRESS_TIME
+    ) {
+      this.triggerGameOver('Out of Fuel', false);
+    }
+  }
+
+  // Also called by the render loop on the game-over screen, where step() no longer runs
+  decayShake(dt) {
+    if (this.screenShake > 0) {
+      this.screenShake = Math.max(0, this.screenShake - dt * SHAKE_DECAY);
+    }
   }
 
   captureSnapshot() {
@@ -170,9 +250,8 @@ export class GameSimulation {
     this.prev = this.captureSnapshot();
     this.time += dt;
 
-    if (this.screenShake > 0) {
-      this.screenShake = Math.max(0, this.screenShake - dt * 3.8);
-    }
+    this.decayShake(dt);
+    this.hullContactTimer = Math.max(0, this.hullContactTimer - dt);
 
     if (this.coinComboTimer > 0) {
       this.coinComboTimer -= dt;
@@ -188,7 +267,7 @@ export class GameSimulation {
 
     const hasFuel = this.fuel > 0;
     const gas = !this.finished && hasFuel && input.gas ? 1 : 0;
-    const brake = !this.finished && hasFuel && input.brake ? 1 : 0;
+    const brake = !this.finished && input.brake ? 1 : 0; // brakes work without fuel
     const turboWanted = !this.finished && hasFuel && input.turbo && this.boost > 0.5;
 
     c.throttle = gas;
@@ -214,11 +293,7 @@ export class GameSimulation {
           this.lowFuelWarned = false;
         }
       } else {
-        this.outOfFuelTimer += dt;
-        const speed = Math.hypot(c.vx, c.vy);
-        if (this.outOfFuelTimer > 2.4 || (this.outOfFuelTimer > 0.6 && speed < 1.1)) {
-          this.triggerGameOver('Out of Fuel', false);
-        }
+        this.updateEmptyTank(dt);
       }
     }
 
@@ -239,13 +314,18 @@ export class GameSimulation {
     // Turbo thruster force along chassis forward direction
     const cosA = Math.cos(c.angle);
     const sinA = Math.sin(c.angle);
+
+    // Nose-up pitch relative to the ground slope, wrapped so the guards survive full flips
+    const groundN = this.terrain.getNormal(c.x);
+    const relPitch = wrapAngle(c.angle - Math.atan2(-groundN.x, groundN.y));
+
     if (turboWanted) {
       const turboThrust = 21.5;
       fx += cosA * turboThrust;
       fy += sinA * turboThrust;
       // Subtle wheelie boost pitch on ground, tapered if nose is already high
       if (c.groundedWheels > 0) {
-        const noseGuard = clamp(1 - Math.max(0, c.angle - 0.25) / 0.5, 0, 1);
+        const noseGuard = clamp(1 - Math.max(0, relPitch - 0.25) / 0.5, 0, 1);
         torque += 1.1 * noseGuard;
       }
     }
@@ -255,13 +335,12 @@ export class GameSimulation {
     const downY = -cosA;
 
     // Engine drive torque calculation
-    const maxWheelSpin = 54.0; // ~28 m/s wheel rim speed (~100 km/h)
-    const maxReverseSpin = -22.0;
     const avgSpin = (c.wheels[0].spin + c.wheels[1].spin) * 0.5;
     const forwardSpeedAlongBody = c.vx * cosA + c.vy * sinA;
 
     let groundedCount = 0;
     let maxSlip = 0;
+    let landingImpact = 0;
 
     for (let i = 0; i < c.wheels.length; i++) {
       const w = c.wheels[i];
@@ -300,42 +379,64 @@ export class GameSimulation {
           const vcx = c.vx - c.omega * rcy;
           const vcy = c.vy + c.omega * rcx;
 
-          const vn = vcx * hit.nx + vcy * hit.ny;
+          let vn = vcx * hit.nx + vcy * hit.ny;
 
-          // Progressive spring + bump stop + asymmetric progressive damper
-          const excess = Math.max(0, comp - maxTravel);
-          const progComp = Math.max(0, comp - 0.26);
-          const fSpring =
-            VEHICLE_SPEC.springK * comp +
-            VEHICLE_SPEC.progK * progComp * progComp +
-            VEHICLE_SPEC.stopK * excess;
-          let dampCoeff = vn < 0 ? VEHICLE_SPEC.dampComp : VEHICLE_SPEC.dampReb;
-          if (vn < 0) {
-            if (progComp > 0) dampCoeff += progComp * 22.0;
-            if (excess > 0) dampCoeff += 14.0;
+          // Touchdown feedback (dust now, one thud + shake per step below)
+          if (w.airTime > LANDING_MIN_AIR_TIME && -vn > LANDING_MIN_IMPACT) {
+            landingImpact = Math.max(landingImpact, -vn);
+            this.particles.emitLandingDust(
+              hit.cx,
+              hit.cy,
+              hit.nx,
+              hit.ny,
+              landingStrength(-vn),
+              stage.palette
+            );
           }
-          const fn = Math.max(0, fSpring - dampCoeff * vn);
-          w.normalForce = fn;
+          w.airTime = 0;
 
-          // Apply normal suspension force at strut mount for stable, authentic chassis pitch
           const rmx = mountX - c.x;
           const rmy = mountY - c.y;
-          const fnx = hit.nx * fn;
-          const fny = hit.ny * fn;
-          fx += fnx;
-          fy += fny;
-          torque += rmx * fny - rmy * fnx;
 
-          // Hard bottom-out positional projection to prevent wheel sinking into terrain
-          if (excess > 0.04) {
-            const push = (excess - 0.04) * 0.45;
+          // Hard bottom-out: project the chassis out of the ground and absorb part of the closing
+          // speed. Done before the damper so the two together can't reverse the velocity.
+          const overTravel = comp - maxTravel;
+          if (overTravel > 0.04) {
+            const push = Math.min(0.3, (overTravel - 0.04) * cosStrut * 0.45);
             c.x += hit.nx * push;
             c.y += hit.ny * push;
             if (vn < 0) {
               c.vx -= hit.nx * vn * 0.35;
               c.vy -= hit.ny * vn * 0.35;
+              vn *= 0.65;
             }
           }
+
+          // Progressive spring + bump stop + asymmetric progressive damper. The compression used
+          // for force is capped so a deep bottom-out can't store trampoline energy.
+          const loadComp = Math.min(comp, maxTravel + 0.3);
+          const excess = Math.max(0, loadComp - maxTravel);
+          const progComp = Math.max(0, loadComp - 0.26);
+          const fSpring =
+            VEHICLE_SPEC.springK * loadComp +
+            VEHICLE_SPEC.progK * progComp * progComp +
+            VEHICLE_SPEC.stopK * excess;
+          let dampCoeff;
+          if (vn < 0) {
+            dampCoeff = VEHICLE_SPEC.dampComp + progComp * 22.0 + (excess > 0 ? 14.0 : 0);
+            dampCoeff = Math.min(dampCoeff, 0.4 / dt); // at most 40% of closing speed per step
+          } else {
+            dampCoeff = VEHICLE_SPEC.dampReb + progComp * 16.0;
+          }
+          const fn = Math.max(0, fSpring - dampCoeff * vn);
+          w.normalForce = fn;
+
+          // Apply normal suspension force at strut mount for stable, authentic chassis pitch
+          const fnx = hit.nx * fn;
+          const fny = hit.ny * fn;
+          fx += fnx;
+          fy += fny;
+          torque += rmx * fny - rmy * fnx;
 
           // Ground tangent pointing forward (+x side)
           const tx = hit.ny;
@@ -344,9 +445,10 @@ export class GameSimulation {
 
           // Compute wheel drive / brake torque
           let wheelTorque = 0;
+          let brakeLock = 0; // direction of travel while braking: spin may not cross zero
           if (gas > 0) {
             // Punchy low-end torque with smooth top-end taper
-            const speedRatio = clamp(w.spin / maxWheelSpin, 0, 1.15);
+            const speedRatio = clamp(w.spin / MAX_WHEEL_SPIN, 0, 1.15);
             const curve = Math.max(0.12, 1.18 - 0.92 * speedRatio * speedRatio);
             const baseDrive = 13.8 * w.driveShare * 2.0; // scaled so 2 wheels sum cleanly
             wheelTorque = baseDrive * curve * (turboWanted ? 1.28 : 1.0);
@@ -354,15 +456,20 @@ export class GameSimulation {
             if (vt > 1.2) {
               // Strong braking
               wheelTorque = -16.5;
+              brakeLock = 1;
+            } else if (!hasFuel) {
+              // Empty tank: no reverse gear, just hold the wheels
+              brakeLock = vt >= 0 ? 1 : -1;
+              wheelTorque = -16.5 * brakeLock;
             } else {
               // Reverse gear
-              const revRatio = clamp(w.spin / maxReverseSpin, 0, 1.1);
+              const revRatio = clamp(w.spin / MAX_REVERSE_SPIN, 0, 1.1);
               const curve = Math.max(0.15, 1.0 - 0.85 * revRatio);
               wheelTorque = -9.6 * w.driveShare * 2.0 * curve;
             }
           } else {
-            // Subtle engine braking / rolling resistance
-            wheelTorque = -w.spin * 0.18;
+            // Subtle engine braking / rolling resistance; freewheel on turbo or an empty tank
+            wheelTorque = -w.spin * (turboWanted || !hasFuel ? 0.05 : 0.18);
           }
 
           // Tire traction model with friction limit (Coulomb clamp)
@@ -384,8 +491,8 @@ export class GameSimulation {
           // Moderate traction pitch transfer so hills feel tactile without uncontrollable back-flips
           let tractionPitch = (rcx * fty - rcy * ftx) * 0.42;
           // Taper nose-up traction pitch if car is already pitched high while grounded
-          if (tractionPitch > 0 && c.angle > 0.32) {
-            const pitchGuard = clamp(1 - (c.angle - 0.32) / 0.65, 0.15, 1);
+          if (tractionPitch > 0 && relPitch > 0.32) {
+            const pitchGuard = clamp(1 - (relPitch - 0.32) / 0.65, 0.15, 1);
             tractionPitch *= pitchGuard;
           }
           torque += tractionPitch;
@@ -393,7 +500,9 @@ export class GameSimulation {
           // Integrate wheel angular spin from drive torque minus ground traction reaction
           const netWheelTorque = wheelTorque - ft * VEHICLE_SPEC.wheelRadius;
           w.spin += (netWheelTorque / VEHICLE_SPEC.wheelInertia) * dt;
-          w.spin = clamp(w.spin, maxReverseSpin * 1.15, maxWheelSpin * 1.3);
+          // Brakes can stop a wheel but never drive it the other way
+          if (brakeLock !== 0 && w.spin * brakeLock < 0) w.spin = 0;
+          w.spin = clamp(w.spin, MAX_REVERSE_SPIN * 1.15, WHEEL_SPIN_LIMIT);
         } else {
           w.grounded = false;
           w.normalForce = 0;
@@ -407,21 +516,40 @@ export class GameSimulation {
 
       // If airborne, wheel smoothly droops toward restLen and spins freely with throttle
       if (!w.grounded) {
+        w.airTime += dt;
         w.ext += (VEHICLE_SPEC.restLen - w.ext) * Math.min(1, dt * 14);
         if (gas > 0) {
-          w.spin += (24.0 * w.driveShare * 2.0 * dt) / VEHICLE_SPEC.wheelInertia * 0.25;
+          // Rev up to the engine limit, or to road speed when flying faster than that (turbo)
+          const revLimit = Math.max(
+            MAX_WHEEL_SPIN * 1.25,
+            forwardSpeedAlongBody / VEHICLE_SPEC.wheelRadius
+          );
+          if (w.spin < revLimit) {
+            const revRate = (2.7 * w.driveShare * 2.0) / VEHICLE_SPEC.wheelInertia; // ~30-38 rad/s²
+            w.spin = Math.min(revLimit, w.spin + revRate * dt);
+          }
         } else if (brake > 0) {
-          w.spin -= (22.0 * dt) / VEHICLE_SPEC.wheelInertia * 0.25;
+          const slowed = w.spin - (2.4 / VEHICLE_SPEC.wheelInertia) * dt; // 30 rad/s²
+          // Stop at zero while travelling forward so the landing doesn't lurch into reverse
+          const canReverse = hasFuel && c.vx < 1.2;
+          w.spin = canReverse ? slowed : Math.max(Math.min(w.spin, 0), slowed);
         } else {
-          w.spin *= Math.pow(0.96, dt * 60);
+          w.spin *= Math.pow(0.995, dt * 60);
         }
-        w.spin = clamp(w.spin, maxReverseSpin * 1.2, maxWheelSpin * 1.25);
+        w.spin = clamp(w.spin, MAX_REVERSE_SPIN * 1.2, WHEEL_SPIN_LIMIT);
       }
 
       w.rot += w.spin * dt;
     }
 
     c.groundedWheels = groundedCount;
+    c.slip = maxSlip;
+
+    if (landingImpact > 0) {
+      const strength = landingStrength(landingImpact);
+      this.screenShake = Math.max(this.screenShake, strength * 0.55);
+      this.callbacks.onLanding?.(strength);
+    }
 
     // Responsive, controllable pitch control:
     // - Airborne: moderate, predictable rotation (~0.45-0.55 turns/s max under input,
@@ -429,8 +557,10 @@ export class GameSimulation {
     //   with crisp nose-down / counter-rotation response to line up landings.
     // - 1 wheel grounded: gentle wheelie hold with nose-up guard, strong nose-down recovery.
     // - 2 wheels grounded: subtle throttle/brake weight transfer with composed damping.
-    if (!this.finished && hasFuel) {
-      const pitchInput = (input.gas ? 1 : 0) - (input.brake ? 1 : 0);
+    // Air control keeps working on an empty tank; on the ground, gas then does nothing.
+    if (!this.finished) {
+      const gasPitch = input.gas && (hasFuel || groundedCount === 0) ? 1 : 0;
+      const pitchInput = gasPitch - (input.brake ? 1 : 0);
       if (groundedCount === 0) {
         if (pitchInput !== 0) {
           const opposing = pitchInput * c.omega < 0;
@@ -452,7 +582,7 @@ export class GameSimulation {
       } else if (groundedCount === 1) {
         if (pitchInput > 0) {
           // Gentle wheelie assist that tapers off past ~25 deg so crests & slopes don't flip you
-          const wheelieGuard = clamp(1 - Math.max(0, c.angle - 0.25) / 0.55, 0, 1);
+          const wheelieGuard = clamp(1 - Math.max(0, relPitch - 0.25) / 0.55, 0, 1);
           torque += 1.5 * wheelieGuard;
         } else if (pitchInput < 0) {
           // Strong nose-down recovery when tapping brake/left
@@ -461,7 +591,7 @@ export class GameSimulation {
         torque -= c.omega * 2.4;
       } else {
         // Subtle weight-transfer feel on 2 wheels
-        const noseGuard = pitchInput > 0 ? clamp(1 - Math.max(0, c.angle - 0.35) / 0.5, 0, 1) : 1;
+        const noseGuard = pitchInput > 0 ? clamp(1 - Math.max(0, relPitch - 0.35) / 0.5, 0, 1) : 1;
         torque += pitchInput * 0.65 * noseGuard;
         torque -= c.omega * 2.0;
       }
@@ -489,6 +619,7 @@ export class GameSimulation {
 
     // Chassis hull collisions (bumpers & rollbar) + rollover check
     let roofHitWhileInverted = false;
+    let roofImpact = 0;
     const postCos = Math.cos(c.angle);
     const postSin = Math.sin(c.angle);
     const isInverted = postCos < -0.22; // tilted past ~103 degrees
@@ -500,9 +631,7 @@ export class GameSimulation {
       const hit = this.terrain.queryCircleContact(wx, wy, hp.r);
 
       if (hit.hit) {
-        if (hp.isRoof && isInverted) {
-          roofHitWhileInverted = true;
-        }
+        this.hullContactTimer = 0.15;
 
         // Positional push-out
         c.x += hit.nx * hit.penetration;
@@ -513,6 +642,11 @@ export class GameSimulation {
         const vpx = c.vx - c.omega * ry;
         const vpy = c.vy + c.omega * rx;
         const vn = vpx * hit.nx + vpy * hit.ny;
+
+        if (hp.isRoof && isInverted) {
+          roofHitWhileInverted = true;
+          roofImpact = Math.max(roofImpact, -vn);
+        }
 
         if (vn < 0) {
           const rCrossN = rx * hit.ny - ry * hit.nx;
@@ -547,15 +681,34 @@ export class GameSimulation {
       const hy = c.y + dh.lx * postSin + dh.ly * postCos;
       const headHit = this.terrain.queryCircleContact(hx, hy, dh.r);
 
-      if (headHit.hit && headHit.penetration > 0.025) {
+      const headContact = headHit.hit && headHit.penetration > 0.025;
+      let headImpact = 0;
+      if (headContact) {
+        const hvx = c.vx - c.omega * (hy - c.y);
+        const hvy = c.vy + c.omega * (hx - c.x);
+        headImpact = -(hvx * headHit.nx + hvy * headHit.ny);
+      }
+
+      // Light scrapes are survivable; the timer bridges the tiny bounces between contacts
+      if (headContact || roofHitWhileInverted) {
+        this.roofContactGrace = 0.12;
+      } else {
+        this.roofContactGrace = Math.max(0, this.roofContactGrace - dt);
+      }
+      this.roofContactTimer = this.roofContactGrace > 0 ? this.roofContactTimer + dt : 0;
+      const heldTooLong = this.roofContactTimer > CRASH_CONTACT_TIME;
+
+      const touchingGround = groundedCount > 0 || this.hullContactTimer > 0;
+
+      if (headContact && (headImpact > CRASH_IMPACT_SPEED || heldTooLong)) {
         this.particles.emitCrashBurst(hx, hy);
         this.screenShake = 1.0;
         this.triggerGameOver('Driver Head Impact', true);
-      } else if (roofHitWhileInverted) {
+      } else if (roofHitWhileInverted && (roofImpact > CRASH_IMPACT_SPEED || heldTooLong)) {
         this.particles.emitCrashBurst(hx, hy);
         this.screenShake = 0.9;
         this.triggerGameOver('Rolled Over', true);
-      } else if (postCos < -0.38 && Math.hypot(c.vx, c.vy) < 1.8) {
+      } else if (touchingGround && postCos < -0.38 && Math.hypot(c.vx, c.vy) < 1.8) {
         this.upsideDownTimer += dt;
         if (this.upsideDownTimer > 0.38) {
           this.particles.emitCrashBurst(hx, hy);
@@ -628,7 +781,7 @@ export class GameSimulation {
           if (p.type === 'fuel') {
             this.fuel = 100;
             this.boost = Math.min(100, this.boost + 18);
-            this.outOfFuelTimer = 0;
+            this.resetEmptyTank();
             this.lowFuelWarned = false;
             this.particles.emitFuelBurst(p.x, p.y);
             this.callbacks.onFuelPickup?.(p.x, p.y + 1.0);
@@ -645,7 +798,7 @@ export class GameSimulation {
     }
 
     // Update engine RPM (0..1) for audio & HUD
-    const wheelRpm = clamp(Math.abs(avgSpin) / maxWheelSpin, 0, 1);
+    const wheelRpm = clamp(Math.abs(avgSpin) / MAX_WHEEL_SPIN, 0, 1);
     const targetRpm = !hasFuel || this.finished
       ? 0
       : clamp(

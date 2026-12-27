@@ -15,6 +15,69 @@ function detRand(i, seed) {
   return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
 }
 
+// Parallax layers scroll at a fixed scale so camera zoom never slides the background
+const PARALLAX_PX_PER_M = 40;
+
+// Camera framing (fractions of screen height)
+const CAM_ANCHOR_Y = 0.6;
+const CAM_CAR_TOP = 0.16; // keep the car's roof below this line
+const CAM_GROUND_BOTTOM = 0.86; // keep the ground under the car above this line
+const CAM_MIN_ZOOM_FRAC = 0.3; // of base zoom
+const CAM_MAX_VIEW_WIDTH = 280; // meters; stays inside the generated/kept terrain window
+
+// Offscreen sprite resolution: coin radius in sprite pixels (52 px/m max zoom * 0.36 * DPR 2)
+const COIN_SPRITE_R = 38;
+const GLOW_SPRITE_HALF = 48;
+const GLOW_SPREAD = 3; // halo radius relative to the particle radius
+
+function makeSprite(half, draw) {
+  const c = document.createElement('canvas');
+  c.width = half * 2;
+  c.height = half * 2;
+  const g = c.getContext('2d');
+  g.translate(half, half);
+  draw(g);
+  return c;
+}
+
+function makeRadialSprite(half, stops) {
+  return makeSprite(half, (g) => {
+    const grad = g.createRadialGradient(0, 0, 0, 0, 0, half);
+    for (const [offset, color] of stops) grad.addColorStop(offset, color);
+    g.fillStyle = grad;
+    g.fillRect(-half, -half, half * 2, half * 2);
+  });
+}
+
+function makeCoinSprite() {
+  const r = COIN_SPRITE_R;
+  return makeSprite(r + 2, (g) => {
+    // Coin disc
+    const grad = g.createLinearGradient(-r, -r, r, r);
+    grad.addColorStop(0, '#fde047');
+    grad.addColorStop(0.5, '#f7931a');
+    grad.addColorStop(1, '#c2410c');
+    g.fillStyle = grad;
+    g.beginPath();
+    g.arc(0, 0, r, 0, Math.PI * 2);
+    g.fill();
+
+    // Inner ring
+    g.strokeStyle = 'rgba(254, 249, 195, 0.85)';
+    g.lineWidth = r * 0.125;
+    g.beginPath();
+    g.arc(0, 0, r * 0.76, 0, Math.PI * 2);
+    g.stroke();
+
+    // Sats / Bitcoin symbol
+    g.fillStyle = '#fffbeb';
+    g.font = `900 ${Math.round(r * 1.18)}px system-ui, sans-serif`;
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText('₿', 0, r * 0.06);
+  });
+}
+
 export class Renderer {
   constructor(canvas) {
     this.canvas = canvas;
@@ -29,7 +92,39 @@ export class Renderer {
     this.initializedCam = false;
 
     this.popups = [];
+
+    // Pre-rendered sprites (no per-frame gradients or shadowBlur)
+    this.coinSprite = makeCoinSprite();
+    this.coinGlowSprite = makeRadialSprite(GLOW_SPRITE_HALF, [
+      [0, 'rgba(247, 147, 26, 0.36)'],
+      [0.1, 'rgba(247, 147, 26, 0.36)'],
+      [1, 'rgba(247, 147, 26, 0)'],
+    ]);
+    this.fuelGlowSprite = makeRadialSprite(GLOW_SPRITE_HALF, [
+      [0, 'rgba(239, 68, 68, 0.42)'],
+      [0.1, 'rgba(239, 68, 68, 0.42)'],
+      [1, 'rgba(239, 68, 68, 0)'],
+    ]);
+    this.glowSprites = new Map(); // particle color -> sprite
+
     this.resize();
+  }
+
+  // Flame / spark sprite: solid core plus a soft halo. Expects a #rrggbb color.
+  getGlowSprite(color) {
+    let sprite = this.glowSprites.get(color);
+    if (!sprite) {
+      const core = 1 / GLOW_SPREAD;
+      sprite = makeRadialSprite(GLOW_SPRITE_HALF, [
+        [0, color],
+        [core * 0.92, color],
+        [core * 1.08, `${color}73`],
+        [core * 1.8, `${color}2e`],
+        [1, `${color}00`],
+      ]);
+      this.glowSprites.set(color, sprite);
+    }
+    return sprite;
   }
 
   resize() {
@@ -95,12 +190,29 @@ export class Renderer {
 
     const lookAheadX = clamp(3.2 + sim.car.vx * 0.24, -1.5, 9.5);
     const targetX = interpCar.x + lookAheadX;
-    const targetY = interpCar.y + 1.1 - Math.min(2.2, altitude * 0.22);
 
     // Zoom out slightly at high speed or high airtime so landings stay visible
     const speedFactor = clamp((speed - 10) / 36, 0, 0.22);
     const altFactor = clamp(altitude / 18, 0, 0.22);
-    const targetZoom = baseZoom * (1 - Math.min(0.32, speedFactor + altFactor));
+    let targetZoom = baseZoom * (1 - Math.min(0.32, speedFactor + altFactor));
+
+    // On big jumps, zoom out further until the car and the ground below both fit. Once clearly
+    // airborne, also account for lower ground a little ahead, where the car will come down.
+    const airBlend = clamp((altitude - 0.5) / 2, 0, 1);
+    const aheadY = sim.terrain.getHeight(interpCar.x + sim.car.vx * 0.4);
+    const lowGroundY = groundY + Math.min(0, aheadY - groundY) * airBlend;
+    const carTopY = interpCar.y + 1.8;
+    const span = Math.max(1, carTopY - (lowGroundY - 0.6));
+    const fitZoom = ((CAM_GROUND_BOTTOM - CAM_CAR_TOP) * this.height) / span;
+    const minZoom = Math.max(baseZoom * CAM_MIN_ZOOM_FRAC, this.width / CAM_MAX_VIEW_WIDTH);
+    targetZoom = Math.max(minZoom, Math.min(targetZoom, fitZoom));
+
+    // Lower the camera just enough to show the ground; keeping the car in view takes priority
+    const maxCamY =
+      lowGroundY - 0.6 + ((CAM_GROUND_BOTTOM - CAM_ANCHOR_Y) * this.height) / targetZoom;
+    const minCamY = carTopY - ((CAM_ANCHOR_Y - CAM_CAR_TOP) * this.height) / targetZoom;
+    const restY = interpCar.y + 1.1 - Math.min(2.2, altitude * 0.22);
+    const targetY = Math.max(minCamY, Math.min(restY, maxCamY));
 
     if (!this.initializedCam) {
       this.camX = targetX;
@@ -109,23 +221,30 @@ export class Renderer {
       this.initializedCam = true;
     } else {
       const kPos = 1 - Math.exp(-dt * 8.5);
-      const kZoom = 1 - Math.exp(-dt * 3.8);
+      // Zoom out a bit faster than back in, so landings settle calmly
+      const kZoom = 1 - Math.exp(-dt * (targetZoom < this.zoom ? 5 : 2.6));
       this.camX += (targetX - this.camX) * kPos;
       this.camY += (targetY - this.camY) * kPos;
       this.zoom += (targetZoom - this.zoom) * kZoom;
+
+      // While easing toward the target, never let the car itself leave the screen
+      this.camY = Math.max(
+        this.camY,
+        carTopY - ((CAM_ANCHOR_Y - 0.06) * this.height) / this.zoom
+      );
     }
   }
 
   worldToScreen(wx, wy, shakeX = 0, shakeY = 0) {
     const anchorX = this.width * 0.36;
-    const anchorY = this.height * 0.6;
+    const anchorY = this.height * CAM_ANCHOR_Y;
     return {
       x: anchorX + (wx - this.camX) * this.zoom + shakeX,
       y: anchorY - (wy - this.camY) * this.zoom + shakeY,
     };
   }
 
-  render(sim, alpha, realDt, isMenu = false) {
+  render(sim, alpha, realDt, isMenu = false, allowShake = true) {
     const ctx = this.ctx;
     const stage = sim.stage;
     const palette = stage.palette;
@@ -134,7 +253,7 @@ export class Renderer {
     this.updateCamera(sim, car, realDt, isMenu);
     this.updatePopups(realDt);
 
-    const shakeMag = sim.screenShake * 11;
+    const shakeMag = allowShake ? sim.screenShake * 11 : 0;
     const shakeX = shakeMag > 0.1 ? (Math.random() - 0.5) * 2 * shakeMag : 0;
     const shakeY = shakeMag > 0.1 ? (Math.random() - 0.5) * 2 * shakeMag : 0;
 
@@ -331,8 +450,13 @@ export class Renderer {
 
     for (let l = 0; l < layers.length; l++) {
       const layer = layers[l];
-      const offsetPx = this.camX * this.zoom * layer.parallax;
+      const offsetPx = this.camX * PARALLAX_PX_PER_M * layer.parallax;
       const stepPx = 18;
+
+      // Vertical parallax eases to a limit so long climbs can't push a layer off screen
+      const maxShiftY = h * 0.1;
+      const shiftY =
+        maxShiftY * Math.tanh(((this.camY - 2) * layer.parallax * 6) / maxShiftY);
 
       ctx.beginPath();
       ctx.moveTo(0, h);
@@ -352,7 +476,7 @@ export class Renderer {
           v = v * 0.75 - Math.max(0, Math.sin(sample * 3.1) - 0.65) * 0.9;
         }
 
-        const y = layer.baseY - v * layer.amp + (this.camY - 2) * layer.parallax * 6;
+        const y = layer.baseY - v * layer.amp + shiftY;
         ridgeY.push({ x, y });
         ctx.lineTo(x, y);
       }
@@ -545,13 +669,7 @@ export class Renderer {
         // Pulsing warm glow behind fuel can
         const pulse = 0.85 + 0.15 * Math.sin(time * 6 + p.phase);
         const glowR = scale * 0.95 * pulse;
-        const glow = ctx.createRadialGradient(sp.x, sp.y, scale * 0.1, sp.x, sp.y, glowR);
-        glow.addColorStop(0, 'rgba(239, 68, 68, 0.42)');
-        glow.addColorStop(1, 'rgba(239, 68, 68, 0)');
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(sp.x, sp.y, glowR, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.drawImage(this.fuelGlowSprite, sp.x - glowR, sp.y - glowR, glowR * 2, glowR * 2);
 
         // Red jerrycan body
         const w = scale * 0.66;
@@ -594,43 +712,13 @@ export class Renderer {
         const shimmer = 0.85 + 0.15 * Math.cos(time * 5 + p.phase);
 
         // Soft gold glow
-        const glow = ctx.createRadialGradient(sp.x, sp.y, r * 0.2, sp.x, sp.y, r * 1.9);
-        glow.addColorStop(0, 'rgba(247, 147, 26, 0.36)');
-        glow.addColorStop(1, 'rgba(247, 147, 26, 0)');
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(sp.x, sp.y, r * 1.9, 0, Math.PI * 2);
-        ctx.fill();
+        const glowR = r * 1.9;
+        ctx.drawImage(this.coinGlowSprite, sp.x - glowR, sp.y - glowR, glowR * 2, glowR * 2);
 
-        ctx.save();
-        ctx.translate(sp.x, sp.y);
-        ctx.scale(shimmer, 1);
-
-        // Coin disc
-        const cGrad = ctx.createLinearGradient(-r, -r, r, r);
-        cGrad.addColorStop(0, '#fde047');
-        cGrad.addColorStop(0.5, '#f7931a');
-        cGrad.addColorStop(1, '#c2410c');
-        ctx.fillStyle = cGrad;
-        ctx.beginPath();
-        ctx.arc(0, 0, r, 0, Math.PI * 2);
-        ctx.fill();
-
-        // Inner ring
-        ctx.strokeStyle = 'rgba(254, 249, 195, 0.85)';
-        ctx.lineWidth = Math.max(1.2, scale * 0.045);
-        ctx.beginPath();
-        ctx.arc(0, 0, r * 0.76, 0, Math.PI * 2);
-        ctx.stroke();
-
-        // Sats / Bitcoin symbol
-        ctx.fillStyle = '#fffbeb';
-        ctx.font = `900 ${Math.max(10, Math.round(r * 1.18))}px system-ui, sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText('₿', 0, 1);
-
-        ctx.restore();
+        // Coin face, squeezed horizontally for the shimmer
+        const halfH = (r * (COIN_SPRITE_R + 2)) / COIN_SPRITE_R;
+        const halfW = halfH * shimmer;
+        ctx.drawImage(this.coinSprite, sp.x - halfW, sp.y - halfH, halfW * 2, halfH * 2);
       }
     }
   }
@@ -643,18 +731,18 @@ export class Renderer {
       const r = (p.sizeEnd + (p.size - p.sizeEnd) * frac) * this.zoom;
       if (r <= 0.3) continue;
 
-      ctx.save();
       ctx.globalAlpha = p.alpha * frac;
       if (p.glow) {
-        ctx.shadowColor = p.color;
-        ctx.shadowBlur = r * 2.2;
+        const half = r * GLOW_SPREAD;
+        ctx.drawImage(this.getGlowSprite(p.color), sp.x - half, sp.y - half, half * 2, half * 2);
+      } else {
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
+        ctx.fill();
       }
-      ctx.fillStyle = p.color;
-      ctx.beginPath();
-      ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
     }
+    ctx.globalAlpha = 1;
   }
 
   drawVehicle(ctx, car, stage, shakeX, shakeY) {
@@ -730,7 +818,7 @@ export class Renderer {
 
     // 2. Driver seated in cockpit (torso + arms + bobbing visor helmet)
     const bobX = car.headBobX * z;
-    const bobY = -car.headBobY * z;
+    const bobY = -Math.min(0.05, car.headBobY) * z; // helmet stays under the roll cage
 
     // Seat back
     ctx.fillStyle = '#1e293b';
@@ -796,11 +884,12 @@ export class Renderer {
     ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.moveTo(-1.35 * z, -0.35 * z);
-    ctx.lineTo(-0.88 * z, -0.92 * z);
-    ctx.lineTo(0.45 * z, -0.88 * z);
+    // Top bar matches the physics roof points (top edge at 1.42, above the helmet)
+    ctx.lineTo(-0.88 * z, -1.38 * z);
+    ctx.lineTo(0.44 * z, -1.38 * z);
     ctx.lineTo(0.95 * z, -0.35 * z);
     // Cross brace
-    ctx.moveTo(-0.88 * z, -0.92 * z);
+    ctx.moveTo(-0.88 * z, -1.38 * z);
     ctx.lineTo(-0.55 * z, -0.25 * z);
     ctx.stroke();
 

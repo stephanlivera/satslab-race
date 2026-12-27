@@ -45,6 +45,17 @@ body {
   display: none !important;
 }
 
+/* Screen-reader-only announcements */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 /* ---------- HUD ---------- */
 
 .hud {
@@ -72,8 +83,6 @@ body {
 
 .hud-panel {
   background: var(--glass);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 11px 16px;

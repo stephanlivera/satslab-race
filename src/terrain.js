@@ -2,6 +2,7 @@
 // culling behind the vehicle, fuel canisters, and Sats coin arcs.
 
 export const TERRAIN_STEP = 0.8; // meters per vertex
+const FUEL_COIN_GAP = 2.2; // meters kept free of coins around each fuel can
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -254,6 +255,10 @@ export class Terrain {
     while (this.nextFuelX < targetX - 10) {
       const fx = this.nextFuelX;
       const fy = this.getHeight(fx) + 0.85;
+      // A coin arc from the previous batch may already reach this far; keep the can clear
+      this.pickups = this.pickups.filter(
+        (p) => p.type !== 'coin' || Math.abs(p.x - fx) >= FUEL_COIN_GAP
+      );
       this.pickups.push({
         id: this.nextPickupId++,
         type: 'fuel',
@@ -281,15 +286,11 @@ export class Terrain {
 
       for (let i = 0; i < count; i++) {
         const cx = startX + i * spacing;
-        // Skip coin if too close to a fuel can
-        let tooClose = false;
-        for (let j = this.pickups.length - 1; j >= Math.max(0, this.pickups.length - 12); j--) {
-          const p = this.pickups[j];
-          if (p.type === 'fuel' && Math.abs(p.x - cx) < 2.2) {
-            tooClose = true;
-            break;
-          }
-        }
+        // Skip coin if too close to any fuel can (cans are pushed before the whole coin batch,
+        // so they can be far back in the list)
+        const tooClose = this.pickups.some(
+          (p) => p.type === 'fuel' && Math.abs(p.x - cx) < FUEL_COIN_GAP
+        );
         if (tooClose) continue;
 
         const t = count > 1 ? i / (count - 1) : 0.5;
@@ -368,19 +369,23 @@ export class Terrain {
   }
 
   // Circle vs terrain polyline collision query.
-  // Returns deepest contact { hit, penetration, nx, ny, cx, cy } for a circle at (px, py) with radius r.
+  // Returns the contact { hit, penetration, nx, ny, cx, cy } at the NEAREST surface point for a
+  // circle at (px, py) with radius r. The terrain is a heightfield, so whether the centre is
+  // above or below the surface at px gives an exact sign for that nearest distance.
   queryCircleContact(px, py, r) {
-    const minIdx = Math.floor((px - r - this.step) / this.step);
-    const maxIdx = Math.ceil((px + r + this.step) / this.step);
+    const depthBelow = this.getHeight(px) - py;
+    const centerBelow = depthBelow > 0;
 
-    let maxPen = -Infinity;
+    // A buried centre can have its nearest surface point further to the side
+    const reach = r + this.step + (centerBelow ? Math.min(depthBelow, 6) : 0);
+    const minIdx = Math.floor((px - reach) / this.step);
+    const maxIdx = Math.ceil((px + reach) / this.step);
+
+    let bestDistSq = Infinity;
     let bestNx = 0;
     let bestNy = 1;
     let bestCx = px;
     let bestCy = py - r;
-
-    const surfaceYAtCenter = this.getHeight(px);
-    const centerBelow = py < surfaceYAtCenter;
 
     for (let idx = minIdx; idx < maxIdx; idx++) {
       const ax = idx * this.step;
@@ -391,53 +396,35 @@ export class Terrain {
       const abx = bx - ax;
       const aby = by - ay;
       const segLenSq = abx * abx + aby * aby;
-      const segLen = Math.sqrt(segLenSq);
 
-      // Outward (upward) normal of segment
-      const segNx = -aby / segLen;
-      const segNy = abx / segLen;
-
-      // Project circle center onto segment
-      let t = ((px - ax) * abx + (py - ay) * aby) / segLenSq;
-      const clampedT = Math.max(0, Math.min(1, t));
-      const qx = ax + abx * clampedT;
-      const qy = ay + aby * clampedT;
-
+      // Closest point on this segment to the circle center
+      const t = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / segLenSq));
+      const qx = ax + abx * t;
+      const qy = ay + aby * t;
       const vx = px - qx;
       const vy = py - qy;
-      const dist = Math.hypot(vx, vy);
+      const distSq = vx * vx + vy * vy;
 
-      // Signed distance along normal
-      let signedDist;
-      let nx = segNx;
-      let ny = segNy;
-
-      if (t >= 0 && t <= 1) {
-        // Interior of segment: exact signed distance
-        signedDist = vx * segNx + vy * segNy;
-      } else {
-        // Endpoint: determine side using surface height check
-        const dotN = vx * segNx + vy * segNy;
-        if (centerBelow && dotN <= 0) {
-          signedDist = -dist;
-        } else if (dist > 1e-5 && dotN >= 0) {
-          signedDist = dist;
-          nx = vx / dist;
-          ny = vy / dist;
-        } else {
-          signedDist = dotN;
-        }
-      }
-
-      const pen = r - signedDist;
-      if (pen > maxPen) {
-        maxPen = pen;
-        bestNx = nx;
-        bestNy = ny;
+      if (distSq < bestDistSq) {
+        bestDistSq = distSq;
         bestCx = qx;
         bestCy = qy;
+        if (distSq > 1e-6) {
+          // Outward direction: surface -> center when above, center -> surface when buried
+          const inv = (centerBelow ? -1 : 1) / Math.sqrt(distSq);
+          bestNx = vx * inv;
+          bestNy = vy * inv;
+        } else {
+          // Center sits on the surface: fall back to the segment's upward normal
+          const invLen = 1 / Math.sqrt(segLenSq);
+          bestNx = -aby * invLen;
+          bestNy = abx * invLen;
+        }
       }
     }
+
+    const bestDist = Math.sqrt(bestDistSq);
+    const maxPen = r - (centerBelow ? -bestDist : bestDist);
 
     if (maxPen > 0) {
       // Slightly blend normal with smooth terrain normal to prevent micro-jolt at vertices
