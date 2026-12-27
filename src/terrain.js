@@ -37,7 +37,7 @@ export class Terrain {
     this.startIndex = -40; // x = -32m
     this.heights = [];
     this.features = []; // structured hill/jump/crater features generated ahead
-    this.featureGenX = 28; // start generating dramatic features after flat launch area
+    this.featureGenX = 52; // approachable opening stretch before structured features begin
 
     // Pickups generated ahead and culled behind
     this.pickups = [];
@@ -48,6 +48,9 @@ export class Terrain {
     // Deterministic RNG streams for features and pickups
     this.featureRng = mulberry32(this.seed + 101);
     this.pickupRng = mulberry32(this.seed + 202);
+
+    // Anchor baseline noise at launch transition x=10 so terrain rolls out smoothly without a cliff
+    this.startNoiseOffset = this.computeBaseNoise(10);
 
     // Pre-generate initial stretch
     this.ensureGenerated(240);
@@ -65,12 +68,14 @@ export class Terrain {
     while (this.featureGenX < targetX) {
       const x = this.featureGenX;
       const diff = this.getDifficulty(x);
+      // Warm-up envelope so the first ~160m introduces hills & jumps gradually
+      const earlyScale = 0.52 + 0.48 * smoothstep((x - 45) / 130);
       const r = this.featureRng();
 
       if (r < cfg.jumpChance) {
         // Launch crest + landing valley
-        const width = 18 + this.featureRng() * 14;
-        const height = (2.6 + diff * 4.4) * (0.75 + this.featureRng() * 0.5);
+        const width = 20 + this.featureRng() * 14;
+        const height = (2.4 + diff * 4.4) * (0.75 + this.featureRng() * 0.5) * earlyScale;
         this.features.push({
           type: 'ramp',
           start: x,
@@ -78,12 +83,12 @@ export class Terrain {
           peak: x + width * 0.62,
           height,
         });
-        this.featureGenX += width + 10 + this.featureRng() * 14;
+        this.featureGenX += width + 12 + this.featureRng() * 14;
       } else if (r < cfg.jumpChance + cfg.whoopsChance) {
         // Series of rhythmic rollers / whoops
         const count = 3 + Math.floor(this.featureRng() * 3);
-        const waveLen = 9 + this.featureRng() * 4.5;
-        const amp = 0.85 + diff * 1.15;
+        const waveLen = 11.5 + this.featureRng() * 5.0;
+        const amp = (0.65 + diff * 1.05) * earlyScale;
         const width = count * waveLen;
         this.features.push({
           type: 'whoops',
@@ -95,8 +100,8 @@ export class Terrain {
         this.featureGenX += width + 14 + this.featureRng() * 14;
       } else if (this.stage.id === 'lunar' && r < 0.72) {
         // Lunar crater bowl with raised rim
-        const width = 22 + this.featureRng() * 18;
-        const depth = (2.2 + diff * 3.8) * (0.8 + this.featureRng() * 0.45);
+        const width = 24 + this.featureRng() * 18;
+        const depth = (2.0 + diff * 3.8) * (0.8 + this.featureRng() * 0.45) * earlyScale;
         this.features.push({
           type: 'crater',
           start: x,
@@ -106,16 +111,16 @@ export class Terrain {
         this.featureGenX += width + 12 + this.featureRng() * 16;
       } else {
         // Big rolling hill or valley
-        const width = 26 + this.featureRng() * 24;
+        const width = 28 + this.featureRng() * 24;
         const dir = this.featureRng() < 0.55 ? 1 : -1;
-        const height = dir * (2.8 + diff * 5.6) * (0.7 + this.featureRng() * 0.55);
+        const height = dir * (2.5 + diff * 5.6) * (0.7 + this.featureRng() * 0.55) * earlyScale;
         this.features.push({
           type: 'hill',
           start: x,
           end: x + width,
           height,
         });
-        this.featureGenX += width + 8 + this.featureRng() * 14;
+        this.featureGenX += width + 10 + this.featureRng() * 14;
       }
     }
   }
@@ -130,23 +135,12 @@ export class Terrain {
     return v0 + (v1 - v0) * f;
   }
 
-  // Raw unconstrained height at world x
-  computeRawHeight(x) {
-    if (x <= -12) {
-      // Gentle backstop mound behind spawn so you can't drive backward forever
-      const back = -12 - x;
-      return Math.min(18, 0.08 * back * back);
-    }
-
-    // Launch flat zone smoothly blends from x=10 to x=28
-    const blend = smoothstep((x - 10) / 18);
-    if (blend <= 0) return 0;
-
+  // Multi-octave rolling noise layers (without launch blend)
+  computeBaseNoise(x) {
     const cfg = this.stage.terrain;
     const diff = this.getDifficulty(x);
     const amp = cfg.baseAmp + (cfg.maxAmp - cfg.baseAmp) * diff;
 
-    // Multi-octave rolling hills + gentle macro elevation wander
     const macro = this.noise1D(x, 85, 11) * (4.5 + diff * 6.5);
     const primary = this.noise1D(x, 26 / (cfg.baseFreq / 0.042), 23) * amp * 0.65;
     const secondary = this.noise1D(x, 12.5, 37) * (0.65 + diff * 1.45);
@@ -155,7 +149,23 @@ export class Terrain {
     // Progressive gentle uphill bias on Alpine so it feels like a mountain climb
     const climbBias = this.stage.id === 'alpine' ? Math.sin(x * 0.012) * 3.2 + x * 0.028 : 0;
 
-    let h = macro + primary + secondary + detail + climbBias;
+    return macro + primary + secondary + detail + climbBias;
+  }
+
+  // Raw unconstrained height at world x
+  computeRawHeight(x) {
+    if (x <= -12) {
+      // Gentle backstop mound behind spawn so you can't drive backward forever
+      const back = -12 - x;
+      return Math.min(18, 0.08 * back * back);
+    }
+
+    // Launch flat zone smoothly blends out over x=10..38, with a gradual 150m difficulty ramp
+    const blend = smoothstep((x - 10) / 28);
+    if (blend <= 0) return 0;
+
+    const earlyAmpScale = 0.45 + 0.55 * smoothstep((x - 10) / 145);
+    let h = (this.computeBaseNoise(x) - this.startNoiseOffset) * earlyAmpScale;
 
     // Add deterministic structured features
     for (let i = 0; i < this.features.length; i++) {
@@ -208,7 +218,9 @@ export class Terrain {
       if (this.heights.length > 0 && x > -12) {
         const prevY = this.heights[this.heights.length - 1];
         const diff = this.getDifficulty(x);
-        const maxSlope = Math.min(cfg.maxSlope, 0.34 + diff * (cfg.maxSlope - 0.34));
+        const earlyRamp = smoothstep((x - 10) / 150);
+        const baseSlopeCap = 0.21 + 0.14 * earlyRamp; // gentle ~12 deg opening, ramping smoothly
+        const maxSlope = Math.min(cfg.maxSlope, baseSlopeCap + diff * (cfg.maxSlope - 0.34));
         const maxDelta = maxSlope * this.step;
         const rawDelta = y - prevY;
         const clampedDelta = Math.max(-maxDelta, Math.min(maxDelta, rawDelta));
@@ -217,7 +229,7 @@ export class Terrain {
         if (this.heights.length >= 2) {
           const prevPrevY = this.heights[this.heights.length - 2];
           const prevDelta = prevY - prevPrevY;
-          const maxSlopeChange = 0.22 * this.step; // keeps transitions wheel-friendly
+          const maxSlopeChange = (0.14 + 0.08 * earlyRamp) * this.step; // keeps transitions wheel-friendly
           const smoothDelta = Math.max(
             prevDelta - maxSlopeChange,
             Math.min(prevDelta + maxSlopeChange, clampedDelta)

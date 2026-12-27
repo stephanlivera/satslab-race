@@ -12,15 +12,15 @@ export const VEHICLE_SPEC = {
   restLen: 0.86,
   minLen: 0.36,
   springK: 44.0,
-  progK: 210.0,
-  stopK: 420.0,
-  dampComp: 5.4,
-  dampReb: 7.4,
+  progK: 190.0,
+  stopK: 280.0,
+  dampComp: 6.2,
+  dampReb: 8.2,
   wheels: [
     // Rear wheel (index 0)
-    { id: 'rear', mx: -1.32, my: -0.06, driveShare: 0.62 },
+    { id: 'rear', mx: -1.32, my: -0.06, driveShare: 0.56 },
     // Front wheel (index 1)
-    { id: 'front', mx: 1.32, my: -0.06, driveShare: 0.38 },
+    { id: 'front', mx: 1.32, my: -0.06, driveShare: 0.44 },
   ],
   // Chassis collision bumpers & rollbar in local coordinates
   hullPoints: [
@@ -243,9 +243,10 @@ export class GameSimulation {
       const turboThrust = 21.5;
       fx += cosA * turboThrust;
       fy += sinA * turboThrust;
-      // Subtle wheelie boost pitch on ground
+      // Subtle wheelie boost pitch on ground, tapered if nose is already high
       if (c.groundedWheels > 0) {
-        torque += 2.6;
+        const noseGuard = clamp(1 - Math.max(0, c.angle - 0.25) / 0.5, 0, 1);
+        torque += 1.1 * noseGuard;
       }
     }
 
@@ -301,14 +302,18 @@ export class GameSimulation {
 
           const vn = vcx * hit.nx + vcy * hit.ny;
 
-          // Progressive spring + bump stop + asymmetric damper
+          // Progressive spring + bump stop + asymmetric progressive damper
           const excess = Math.max(0, comp - maxTravel);
-          const progComp = Math.max(0, comp - 0.28);
+          const progComp = Math.max(0, comp - 0.26);
           const fSpring =
             VEHICLE_SPEC.springK * comp +
             VEHICLE_SPEC.progK * progComp * progComp +
             VEHICLE_SPEC.stopK * excess;
-          const dampCoeff = vn < 0 ? VEHICLE_SPEC.dampComp : VEHICLE_SPEC.dampReb;
+          let dampCoeff = vn < 0 ? VEHICLE_SPEC.dampComp : VEHICLE_SPEC.dampReb;
+          if (vn < 0) {
+            if (progComp > 0) dampCoeff += progComp * 22.0;
+            if (excess > 0) dampCoeff += 14.0;
+          }
           const fn = Math.max(0, fSpring - dampCoeff * vn);
           w.normalForce = fn;
 
@@ -371,13 +376,19 @@ export class GameSimulation {
           w.slip = Math.abs(vSlip);
           if (w.slip > maxSlip) maxSlip = w.slip;
 
-          // Apply traction force at tire contact patch (gives natural wheelie / dive pitch!)
+          // Apply traction force at tire contact patch (gives natural wheelie / dive pitch)
           const ftx = tx * ft;
           const fty = ty * ft;
           fx += ftx;
           fy += fty;
-          // Attenuate traction pitch slightly for crisp arcade control
-          torque += (rcx * fty - rcy * ftx) * 0.68;
+          // Moderate traction pitch transfer so hills feel tactile without uncontrollable back-flips
+          let tractionPitch = (rcx * fty - rcy * ftx) * 0.42;
+          // Taper nose-up traction pitch if car is already pitched high while grounded
+          if (tractionPitch > 0 && c.angle > 0.32) {
+            const pitchGuard = clamp(1 - (c.angle - 0.32) / 0.65, 0.15, 1);
+            tractionPitch *= pitchGuard;
+          }
+          torque += tractionPitch;
 
           // Integrate wheel angular spin from drive torque minus ground traction reaction
           const netWheelTorque = wheelTorque - ft * VEHICLE_SPEC.wheelRadius;
@@ -412,31 +423,50 @@ export class GameSimulation {
 
     c.groundedWheels = groundedCount;
 
-    // Responsive pitch control:
-    // - Airborne: full D = pitch nose up (+torque), A = pitch nose down (-torque)
-    // - 1 wheel grounded: gentle wheelie / landing control assist
-    // - 2 wheels grounded: subtle throttle/brake weight transfer
+    // Responsive, controllable pitch control:
+    // - Airborne: moderate, predictable rotation (~0.45-0.55 turns/s max under input,
+    //   so a full flip needs ~1.6-2.0s of held input + big airtime),
+    //   with crisp nose-down / counter-rotation response to line up landings.
+    // - 1 wheel grounded: gentle wheelie hold with nose-up guard, strong nose-down recovery.
+    // - 2 wheels grounded: subtle throttle/brake weight transfer with composed damping.
     if (!this.finished && hasFuel) {
       const pitchInput = (input.gas ? 1 : 0) - (input.brake ? 1 : 0);
       if (groundedCount === 0) {
-        const airTorque = 16.5;
-        torque += pitchInput * airTorque;
-        // Soft angular stabilization when neutral so landings can be lined up cleanly
-        if (pitchInput === 0) {
-          torque -= c.omega * 2.2;
+        if (pitchInput !== 0) {
+          const opposing = pitchInput * c.omega < 0;
+          if (opposing) {
+            // Crisp counter-torque when reversing spin (e.g. A/Left to arrest a backflip)
+            torque += pitchInput * 10.5 - c.omega * 2.6;
+          } else {
+            // Smooth ramp up to controllable max air spin (~3.35 rad/s ≈ 0.53 turns/s)
+            const targetRate = 3.55;
+            const speedInDir = c.omega * pitchInput;
+            const headroom = clamp(1 - speedInDir / targetRate, 0, 1);
+            // Gentle start on short hops, steady controllable rate on big jumps
+            torque += pitchInput * (7.4 * headroom + 1.3) - c.omega * 0.5;
+          }
         } else {
-          torque -= c.omega * 0.55;
+          // Smooth angular stabilization when neutral so landings can be lined up cleanly
+          torque -= c.omega * 3.0;
         }
       } else if (groundedCount === 1) {
-        torque += pitchInput * 5.2;
-        torque -= c.omega * 1.4;
+        if (pitchInput > 0) {
+          // Gentle wheelie assist that tapers off past ~25 deg so crests & slopes don't flip you
+          const wheelieGuard = clamp(1 - Math.max(0, c.angle - 0.25) / 0.55, 0, 1);
+          torque += 1.5 * wheelieGuard;
+        } else if (pitchInput < 0) {
+          // Strong nose-down recovery when tapping brake/left
+          torque -= 4.6;
+        }
+        torque -= c.omega * 2.4;
       } else {
-        // Slight weight-transfer feel on 2 wheels
-        torque += pitchInput * 1.5;
-        torque -= c.omega * 1.2;
+        // Subtle weight-transfer feel on 2 wheels
+        const noseGuard = pitchInput > 0 ? clamp(1 - Math.max(0, c.angle - 0.35) / 0.5, 0, 1) : 1;
+        torque += pitchInput * 0.65 * noseGuard;
+        torque -= c.omega * 2.0;
       }
     } else {
-      torque -= c.omega * 0.8;
+      torque -= c.omega * 1.2;
     }
 
     // Semi-implicit Euler integration for chassis
@@ -444,8 +474,8 @@ export class GameSimulation {
     c.vy += (fy / VEHICLE_SPEC.mass) * dt;
     c.omega += (torque / VEHICLE_SPEC.inertia) * dt;
 
-    // Clamp extreme angular speed for clean playability
-    c.omega = clamp(c.omega, -7.8, 7.8);
+    // Clamp angular speed to a controllable hill-climb range (~0.64 turns/s max)
+    c.omega = clamp(c.omega, -4.0, 4.0);
 
     c.x += c.vx * dt;
     c.y += c.vy * dt;
