@@ -4,6 +4,7 @@
 
 import { TERRAIN_STEP } from './terrain.js';
 import { VEHICLE_SPEC } from './physics.js';
+import { nextGateAfter } from './modes.js';
 import {
   COIN_SPRITE_R,
   FUEL_SPRITE_HALF_M,
@@ -16,9 +17,11 @@ import {
   drawProp,
   makeCoinSprite,
   makeFlameSprite,
+  makeFuelBeamSprite,
   makeFuelCanSprite,
   makeRadialSprite,
   makeShadowSprite,
+  makeTrackSprites,
   makeWheelSprites,
   smooth01,
 } from './sprites.js';
@@ -42,12 +45,16 @@ const CAR_LENGTH = 4.1; // meters, bumper to exhaust plus breathing room
 // Popups
 const POPUP_FOLLOW = 0.9; // fraction of car velocity, so text stays with the action
 const POPUP_LIFE = 1.35;
-const POPUP_MARGIN = { side: 14, top: 112, bottom: 118 }; // clear of the HUD panels
+const POPUP_MARGIN = { side: 14, top: 142, bottom: 118 }; // clear of the HUD panels
 const POPUP_MERGE_TIME = 0.6; // seconds in which "+N" pickups add up into one popup
 
 // Wheel spin (rad/s) range over which the sharp sprite hands over to the blurred one
 const WHEEL_BLUR_START = 18;
 const WHEEL_BLUR_FULL = 32;
+
+const FUEL_BEAM_WIDTH = 1.5; // meters
+const FUEL_BEAM_EXTRA = 1.1; // from the reach of the car's centre down to its wheels
+const ZONE_SIGN_LEAD = 5; // meters between a zone's warning sign and the zone
 
 const STREAK_COUNT = 12;
 const STREAK_MIN_SPEED = 22; // m/s
@@ -97,6 +104,8 @@ export class Renderer {
       [0.1, 'rgba(239, 68, 68, 0.42)'],
       [1, 'rgba(239, 68, 68, 0)'],
     ]);
+    this.fuelBeamSprite = makeFuelBeamSprite();
+    this.trackSprites = makeTrackSprites();
     this.shadowSprite = makeShadowSprite();
     this.wheelSprites = makeWheelSprites();
     this.flameOuter = makeFlameSprite('#fbbf24', '#f97316', '#dc2626');
@@ -353,13 +362,14 @@ export class Renderer {
     drawProps(ctx, this.props, stage, sim.terrain, view);
     this.drawTumbleweed(ctx, sim.terrain, view, dt);
 
-    // 3. Terrain cross-section, distance posts, weather, car shadow
+    // 3. Terrain cross-section with its zones, posts, gates, finish line; weather, car shadow
     this.drawTerrain(ctx, sim.terrain, stage, view);
+    this.drawTrackMarkers(ctx, sim, view);
     this.scenery.drawWeather(ctx, w, h, this.camX, this.camY, this.fxTime);
     this.drawCarShadow(ctx, sim.terrain, car, view);
 
     // 4. Pickups (fuel cans & Sats coins)
-    this.drawPickups(ctx, sim.terrain.pickups, sim.time, view);
+    this.drawPickups(ctx, sim.terrain.pickups, sim.time, view, stage.fuelReachUp);
 
     // 5. Particles behind/around car
     this.drawParticles(ctx, sim.particles.particles, stage, view);
@@ -493,7 +503,8 @@ export class Renderer {
     ctx.stroke();
 
     // Grass and stones / sand ripples and lips / craters and regolith rocks
-    drawDetails(ctx, this.details, stage, pts, zoom);
+    drawDetails(ctx, this.details, stage, pts, zoom, terrain.zones.list);
+    this.drawZones(ctx, terrain, pts, view);
 
     // Distance marker flags every 50m (starting at 50m)
     const firstMark = Math.max(50, Math.ceil(leftWorldX / 50) * 50);
@@ -533,6 +544,115 @@ export class Renderer {
     }
   }
 
+  // Path along the surface of one zone, `lower` pixels below it, reusing the visible points
+  traceZone(ctx, terrain, pts, zone, view, lower) {
+    const z = view.zoom;
+    const from = Math.max(zone.start, pts[0].wx);
+    const to = Math.min(zone.end, pts[pts.length - 1].wx);
+    ctx.beginPath();
+    ctx.moveTo(view.ox + from * z, view.oy - terrain.getHeight(from) * z + lower);
+    for (let i = Math.max(0, Math.ceil(from / TERRAIN_STEP) - pts[0].idx); i < pts.length; i++) {
+      if (pts[i].wx >= to) break;
+      ctx.lineTo(pts[i].x, pts[i].y + lower);
+    }
+    ctx.lineTo(view.ox + to * z, view.oy - terrain.getHeight(to) * z + lower);
+  }
+
+  // Each zone has its own shape as well as its own colour: spiky glossy ice, humped soft sand, or a
+  // plate with chevrons. A warning sign stands just ahead of each.
+  drawZones(ctx, terrain, pts, view) {
+    const z = view.zoom;
+    const first = pts[0].wx;
+    const last = pts[pts.length - 1].wx;
+    const surfaceY = (x) => view.oy - terrain.getHeight(x) * z;
+
+    for (const zone of terrain.zones.list) {
+      if (zone.end < first || zone.start - ZONE_SIGN_LEAD > last) continue;
+
+      const signX = zone.start - ZONE_SIGN_LEAD;
+      drawProp(ctx, this.trackSprites.signs[zone.type], view.ox + signX * z, surfaceY(signX), z);
+      if (zone.start > last) continue;
+
+      if (zone.type === 'pad') {
+        const x = (zone.start + zone.end) / 2;
+        const slope = (terrain.getHeight(x + 1) - terrain.getHeight(x - 1)) / 2;
+        drawProp(ctx, this.trackSprites.pad, view.ox + x * z, surfaceY(x), z, -Math.atan(slope));
+        continue;
+      }
+
+      const ice = zone.type === 'ice';
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'butt';
+      this.traceZone(ctx, terrain, pts, zone, view, z * 0.17);
+      ctx.strokeStyle = ice ? '#38a3d8' : '#7c3a0c';
+      ctx.lineWidth = z * 0.46;
+      ctx.stroke();
+
+      // Icicles below the crust, or humps of loose sand on top of it
+      ctx.fillStyle = ice ? '#7dd3fc' : '#a8601a';
+      ctx.beginPath();
+      const spacing = ice ? 0.9 : 1.15;
+      const count = Math.floor((zone.end - zone.start) / spacing);
+      for (let i = 0; i < count; i++) {
+        const x0 = zone.start + i * spacing;
+        const x1 = x0 + spacing;
+        if (x1 < first || x0 > last) continue;
+        const px0 = view.ox + x0 * z;
+        const px1 = view.ox + x1 * z;
+        const y0 = surfaceY(x0);
+        const y1 = surfaceY(x1);
+        const mid = (y0 + y1) / 2;
+        if (ice) {
+          const depth = (0.65 + 0.4 * detRand(i, 877)) * z;
+          ctx.moveTo(px0, y0 + z * 0.3);
+          ctx.lineTo((px0 + px1) / 2, mid + depth);
+          ctx.lineTo(px1, y1 + z * 0.3);
+        } else {
+          ctx.moveTo(px0, y0 + z * 0.12);
+          ctx.quadraticCurveTo((px0 + px1) / 2, mid - z * 0.3, px1, y1 + z * 0.12);
+        }
+      }
+      ctx.fill();
+      if (!ice) {
+        ctx.strokeStyle = '#4a2006';
+        ctx.lineWidth = Math.max(1, z * 0.04);
+        ctx.stroke();
+        continue;
+      }
+
+      this.traceZone(ctx, terrain, pts, zone, view, z * 0.05);
+      ctx.strokeStyle = '#d5f3ff';
+      ctx.lineWidth = z * 0.2;
+      ctx.stroke();
+      // Broken highlight reads as gloss
+      this.traceZone(ctx, terrain, pts, zone, view, 0);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = Math.max(1.5, z * 0.06);
+      ctx.setLineDash([z * 1.1, z * 0.45, z * 0.3, z * 0.45]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+
+  // Confirmation gates, the finish line and the best-distance flag
+  drawTrackMarkers(ctx, sim, view) {
+    const { gateWaiting, gatePassed, finish, bestFlag } = this.trackSprites;
+    const place = (sprite, x) => {
+      const y = view.oy - sim.terrain.getHeight(x) * view.zoom;
+      drawProp(ctx, sprite, view.ox + x * view.zoom, y, view.zoom);
+    };
+    const right = view.right + 3;
+
+    let gate = nextGateAfter(Math.max(0, view.left - 3), sim.rules);
+    while (gate <= right) {
+      place(gate < sim.nextGateX ? gatePassed : gateWaiting, gate);
+      gate = nextGateAfter(gate, sim.rules);
+    }
+    const { length } = sim.rules;
+    if (length !== null && length > view.left - 4 && length <= right) place(finish, length);
+    if (sim.flagX > 0 && sim.flagX > view.left - 3 && sim.flagX <= right) place(bestFlag, sim.flagX);
+  }
+
   // Soft shadow on the ground below the car: tilts with the slope, widens and fades with height
   drawCarShadow(ctx, terrain, car, view) {
     const z = view.zoom;
@@ -550,7 +670,7 @@ export class Renderer {
     ctx.restore();
   }
 
-  drawPickups(ctx, pickups, time, view) {
+  drawPickups(ctx, pickups, time, view, fuelReachUp) {
     const scale = view.zoom;
     const leftX = view.left - 3;
     const rightX = view.right + 3;
@@ -564,6 +684,12 @@ export class Renderer {
       const y = view.oy - (p.y + bob) * scale;
 
       if (p.type === 'fuel') {
+        if (fuelReachUp > 0) {
+          // Low gravity: the can may be grabbed from anywhere in this beam
+          const beamW = FUEL_BEAM_WIDTH * scale;
+          const beamH = (fuelReachUp + FUEL_BEAM_EXTRA) * scale;
+          ctx.drawImage(this.fuelBeamSprite, x - beamW / 2, view.oy - p.y * scale - beamH, beamW, beamH);
+        }
         // Pulsing warm glow behind fuel can
         const pulse = 0.85 + 0.15 * Math.sin(time * 6 + p.phase);
         const glowR = scale * 0.95 * pulse;

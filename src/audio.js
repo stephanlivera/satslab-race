@@ -450,6 +450,77 @@ export class AudioEngine {
     });
   }
 
+  // One enveloped tone; `slideTo` glides the pitch over the note
+  tone(type, freq, start, length, volume, slideTo = null) {
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, start);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, start + length);
+    gain.gain.setValueAtTime(0.001, start);
+    gain.gain.linearRampToValueAtTime(volume, start + Math.min(0.012, length * 0.2));
+    gain.gain.exponentialRampToValueAtTime(0.001, start + length);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(start);
+    osc.stop(start + length + 0.02);
+  }
+
+  // Trick points banked: richer for a better landing, higher as the chain grows
+  playBank(grade, chain = 1) {
+    if (!this.unlocked || !this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    const base = 440 * Math.pow(2, ((chain - 1) * 4) / 12);
+    const steps = grade === 'PERFECT' ? [1, 1.25, 1.5, 2] : grade === 'CLEAN' ? [1, 1.25, 1.5] : [1, 1.12];
+    steps.forEach((ratio, i) => this.tone('triangle', base * ratio, now + i * 0.05, 0.22, 0.2));
+  }
+
+  // Confirmation gate: a solid two-note chime over a low thump
+  playGate() {
+    if (!this.unlocked || !this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    this.tone('sine', 150, now, 0.2, 0.26, 70);
+    this.tone('triangle', 659.25, now, 0.16, 0.2);
+    this.tone('triangle', 987.77, now + 0.09, 0.34, 0.2);
+  }
+
+  playJumpPad() {
+    if (!this.unlocked || !this.ctx || this.muted) return;
+    this.tone('sine', 190, this.ctx.currentTime, 0.32, 0.26, 860);
+  }
+
+  playFinish() {
+    if (!this.unlocked || !this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    [523.25, 659.25, 783.99, 1046.5, 1318.5].forEach((freq, i) => {
+      this.tone('triangle', freq, now + i * 0.09, i === 4 ? 0.6 : 0.2, 0.2);
+    });
+  }
+
+  // Star number `index` landing on the results screen after `delay` seconds
+  playStar(index, delay = 0) {
+    if (!this.unlocked || !this.ctx || this.muted) return;
+    const t = this.ctx.currentTime + delay;
+    const freq = 880 * Math.pow(2, (index * 3) / 12);
+    this.tone('triangle', freq, t, 0.3, 0.2);
+    this.tone('sine', freq * 2, t + 0.04, 0.34, 0.1);
+  }
+
+  playPurchase() {
+    if (!this.unlocked || !this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    this.tone('square', 220, now, 0.07, 0.07);
+    this.tone('triangle', 587.33, now + 0.06, 0.14, 0.2);
+    this.tone('triangle', 880, now + 0.14, 0.3, 0.2);
+  }
+
+  playDenied() {
+    if (!this.unlocked || !this.ctx || this.muted) return;
+    const now = this.ctx.currentTime;
+    this.tone('square', 196, now, 0.09, 0.06);
+    this.tone('square', 155, now + 0.1, 0.14, 0.06);
+  }
+
   playClick() {
     if (!this.unlocked || !this.ctx || this.muted) return;
     const now = this.ctx.currentTime;

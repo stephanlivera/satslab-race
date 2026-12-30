@@ -1,8 +1,21 @@
 // Deterministic procedural endless terrain generator with drivable slope constraints,
-// culling behind the vehicle, fuel canisters, and Sats coin arcs.
+// culling behind the vehicle, fuel canisters, Sats coin arcs, and surface zones.
+
+import { chooseFuelX } from './fuelplan.js';
+import { ZoneTrack } from './zones.js';
 
 export const TERRAIN_STEP = 0.8; // meters per vertex
 const FUEL_COIN_GAP = 2.2; // meters kept free of coins around each fuel can
+const HEIGHT_MARGIN = 60; // meters of ground generated past the target, for zones and pad arcs
+const ZONE_MARGIN = 20; // zones are generated this far past the target, ahead of every pickup
+const FINISH_CLEAR = 4; // no pickups this close to a finish line or beyond it
+
+// Coin arc along the flight path of a car crossing a jump pad at this speed
+const PAD_ARC_SPEED = 18; // m/s
+const PAD_ARC_TIME = 0.17; // seconds of flight between coins
+const PAD_ARC_MAX = 9; // coins
+const PAD_ARC_REACH = 38; // meters
+const RIDE_HEIGHT = 1.3; // chassis centre above the ground
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -43,12 +56,28 @@ export class Terrain {
     // Pickups generated ahead and culled behind
     this.pickups = [];
     this.nextPickupId = 1;
-    this.nextFuelX = stage.terrain.fuelBaseSpacing * 0.82;
+    this.nextFuelX = stage.terrain.fuelBaseSpacing * 0.82; // planned, before fitting to the hills
+    this.fuelGap = this.nextFuelX; // planned distance from the previous can
+    this.lastFuelX = 0;
     this.nextCoinGroupX = 24;
 
-    // Deterministic RNG streams for features and pickups
+    // Separate deterministic RNG streams, so the order in which things are generated (it depends
+    // on driving speed) never changes the track
     this.featureRng = mulberry32(this.seed + 101);
-    this.pickupRng = mulberry32(this.seed + 202);
+    this.coinRng = mulberry32(this.seed + 202);
+    this.fuelRng = mulberry32(this.seed + 303);
+    this.trackLength = stage.trackLength ?? Infinity;
+    this.zones = new ZoneTrack(stage.zones, mulberry32(this.seed + 404), this.trackLength);
+
+    // Bound once: these are passed to the fuel plan and the zone generator
+    this.heightAt = (x) => this.getHeight(x);
+    this.padAt = (x) => {
+      const zone = this.zones.at(x);
+      return zone && zone.impulse > 0 ? zone : null;
+    };
+    this.addZone = (zone) => {
+      if (zone.impulse > 0) this.addPadArc(zone);
+    };
 
     // Anchor baseline noise at launch transition x=10 so terrain rolls out smoothly without a cliff
     this.startNoiseOffset = this.computeBaseNoise(10);
@@ -60,7 +89,10 @@ export class Terrain {
   // Difficulty scales smoothly from 0 at 0m to 1 around 1600m+
   getDifficulty(x) {
     if (x <= 15) return 0;
-    return Math.min(1, 1 - Math.exp(-(x - 15) / 680));
+    const base = 1 - Math.exp(-(x - 15) / 680);
+    // Story levels are short, so the harder ones start further up the curve
+    const boost = this.stage.terrain.difficultyBoost;
+    return Math.min(1, boost ? base + boost * Math.min(1, (x - 15) / 120) : base);
   }
 
   // Generate deterministic macro features (big climbs, launch ramps, valleys, whoops, craters)
@@ -206,7 +238,7 @@ export class Terrain {
   ensureGenerated(targetX) {
     this.generateFeaturesUpTo(targetX + 80);
 
-    const neededEndIndex = Math.ceil((targetX + 20) / this.step);
+    const neededEndIndex = Math.ceil((targetX + HEIGHT_MARGIN) / this.step);
     let currentEndIndex = this.startIndex + this.heights.length - 1;
     const cfg = this.stage.terrain;
 
@@ -245,70 +277,102 @@ export class Terrain {
       currentEndIndex = nextIndex;
     }
 
+    this.zones.generateUpTo(targetX + ZONE_MARGIN, this.heightAt, this.addZone);
     this.generatePickupsUpTo(targetX);
+  }
+
+  // Coins never sit on top of a fuel can, whichever of the two was generated first
+  addCoin(x, y, phase) {
+    if (x > this.trackLength - FINISH_CLEAR) return;
+    for (let i = 0; i < this.pickups.length; i++) {
+      const p = this.pickups[i];
+      if (p.type === 'fuel' && Math.abs(p.x - x) < FUEL_COIN_GAP) return;
+    }
+    this.pickups.push({
+      id: this.nextPickupId++,
+      type: 'coin',
+      x,
+      y,
+      radius: 0.62,
+      collected: false,
+      phase,
+    });
+  }
+
+  addFuel(x, phase) {
+    if (x > Math.min(this.trackLength - FINISH_CLEAR, this.stage.terrain.fuelUntil ?? Infinity)) return;
+    this.pickups = this.pickups.filter(
+      (p) => p.type !== 'coin' || Math.abs(p.x - x) >= FUEL_COIN_GAP
+    );
+    this.pickups.push({
+      id: this.nextPickupId++,
+      type: 'fuel',
+      x,
+      y: this.getHeight(x) + 0.85,
+      radius: 0.78,
+      collected: false,
+      passed: false, // set once the car has driven past without collecting it
+      phase,
+    });
+  }
+
+  addPadArc(pad) {
+    const x0 = (pad.start + pad.end) / 2;
+    const n = this.getNormal(x0);
+    const vx = n.y * PAD_ARC_SPEED + n.x * pad.impulse;
+    const vy = -n.x * PAD_ARC_SPEED + n.y * pad.impulse;
+    const y0 = this.getHeight(x0) + RIDE_HEIGHT;
+    for (let i = 1; i <= PAD_ARC_MAX; i++) {
+      const t = i * PAD_ARC_TIME;
+      const x = x0 + vx * t;
+      const y = y0 + vy * t - 0.5 * this.stage.gravity * t * t;
+      if (x - x0 > PAD_ARC_REACH || y < this.getHeight(x) + 0.9) break;
+      this.addCoin(x, y, i * 0.45);
+    }
   }
 
   generatePickupsUpTo(targetX) {
     const cfg = this.stage.terrain;
 
-    // Place fuel canisters deterministically at reachable intervals
+    // Fuel canisters at regular intervals, each moved to where cars are on the ground. The next
+    // interval starts from the planned position, so those moves never add up.
     while (this.nextFuelX < targetX - 10) {
-      const fx = this.nextFuelX;
-      const fy = this.getHeight(fx) + 0.85;
-      // A coin arc from the previous batch may already reach this far; keep the can clear
-      this.pickups = this.pickups.filter(
-        (p) => p.type !== 'coin' || Math.abs(p.x - fx) >= FUEL_COIN_GAP
-      );
-      this.pickups.push({
-        id: this.nextPickupId++,
-        type: 'fuel',
-        x: fx,
-        y: fy,
-        radius: 0.78,
-        collected: false,
-        phase: this.pickupRng() * Math.PI * 2,
+      const nominalX = this.nextFuelX;
+      const x = chooseFuelX({
+        heightAt: this.heightAt,
+        gravity: this.stage.gravity,
+        nominalX,
+        prevX: this.lastFuelX,
+        nominalGap: this.fuelGap,
+        reachUp: this.stage.fuelReachUp,
+        padAt: this.padAt,
       });
+      this.addFuel(x, this.fuelRng() * Math.PI * 2);
+      this.lastFuelX = x;
 
-      const diff = this.getDifficulty(fx);
+      const diff = this.getDifficulty(nominalX);
       const spacing =
         cfg.fuelBaseSpacing + (cfg.fuelMaxSpacing - cfg.fuelBaseSpacing) * diff;
-      const jitter = (this.pickupRng() - 0.5) * 18;
-      this.nextFuelX += Math.max(125, spacing + jitter);
+      const jitter = (this.fuelRng() - 0.5) * 18;
+      this.fuelGap = Math.max(125, spacing + jitter);
+      this.nextFuelX += this.fuelGap;
     }
 
     // Place Sats coin arcs along hills & jumps
     while (this.nextCoinGroupX < targetX - 10) {
       const startX = this.nextCoinGroupX;
-      const count = 4 + Math.floor(this.pickupRng() * 4); // 4 to 7 coins
-      const spacing = 2.1 + this.pickupRng() * 0.6;
-      const elevated = this.pickupRng() < 0.35; // arc over hill/jump
-      const arcBoost = elevated ? 1.4 + this.pickupRng() * 1.4 : 0;
+      const count = 4 + Math.floor(this.coinRng() * 4); // 4 to 7 coins
+      const spacing = 2.1 + this.coinRng() * 0.6;
+      const elevated = this.coinRng() < 0.35; // arc over hill/jump
+      const arcBoost = elevated ? 1.4 + this.coinRng() * 1.4 : 0;
 
       for (let i = 0; i < count; i++) {
         const cx = startX + i * spacing;
-        // Skip coin if too close to any fuel can (cans are pushed before the whole coin batch,
-        // so they can be far back in the list)
-        const tooClose = this.pickups.some(
-          (p) => p.type === 'fuel' && Math.abs(p.x - cx) < FUEL_COIN_GAP
-        );
-        if (tooClose) continue;
-
-        const t = count > 1 ? i / (count - 1) : 0.5;
-        const arc = Math.sin(t * Math.PI) * arcBoost;
-        const cy = this.getHeight(cx) + 0.9 + arc;
-
-        this.pickups.push({
-          id: this.nextPickupId++,
-          type: 'coin',
-          x: cx,
-          y: cy,
-          radius: 0.62,
-          collected: false,
-          phase: i * 0.45,
-        });
+        const arc = Math.sin((i / (count - 1)) * Math.PI) * arcBoost;
+        this.addCoin(cx, this.getHeight(cx) + 0.9 + arc, i * 0.45);
       }
 
-      this.nextCoinGroupX += count * spacing + 14 + this.pickupRng() * 20;
+      this.nextCoinGroupX += count * spacing + 14 + this.coinRng() * 20;
     }
   }
 
@@ -327,6 +391,8 @@ export class Terrain {
     while (this.features.length > 0 && this.features[0].end < minX - 20) {
       this.features.shift();
     }
+
+    this.zones.cullBehind(minX - 15);
 
     // Cull old/collected pickups behind camera
     if (this.pickups.length > 0) {

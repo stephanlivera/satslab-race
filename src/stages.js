@@ -10,6 +10,8 @@ export const STAGES = [
     gravity: 18.0,
     grip: 1.18,
     drag: 0.012,
+    fuelReachUp: 0, // extra meters a fuel can may be collected from above
+    zones: { type: 'ice', startX: 200 },
     gravityLabel: '1.0 G',
     gripLabel: 'High Grip',
     accent: '#22c55e',
@@ -64,6 +66,8 @@ export const STAGES = [
     gravity: 19.2,
     grip: 0.9,
     drag: 0.013,
+    fuelReachUp: 0,
+    zones: { type: 'sand', startX: 200 },
     gravityLabel: '1.05 G',
     gripLabel: 'Loose Sand',
     accent: '#f59e0b',
@@ -118,6 +122,8 @@ export const STAGES = [
     gravity: 7.4,
     grip: 0.82,
     drag: 0.004,
+    fuelReachUp: 1.6,
+    zones: { type: 'pad', startX: 200 },
     gravityLabel: '0.4 G',
     gripLabel: 'Dusty Regolith',
     accent: '#38bdf8',
@@ -168,4 +174,18 @@ export const STAGES = [
 
 export function getStageById(id) {
   return STAGES.find((s) => s.id === id) || STAGES[0];
+}
+
+// A track in an existing biome. `id` stays the biome id: terrain, scenery and props branch on it,
+// and the renderer's baked art is reused between variants.
+export function makeStageVariant(biomeId, { name, seed, terrain = {}, zones, trackLength = Infinity }) {
+  const base = getStageById(biomeId);
+  return {
+    ...base,
+    name,
+    seed,
+    trackLength,
+    zones: zones === undefined ? base.zones : zones,
+    terrain: { ...base.terrain, ...terrain },
+  };
 }

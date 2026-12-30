@@ -172,6 +172,196 @@ export function makeFuelCanSprite() {
   });
 }
 
+// ---------- Track markers ----------
+// All in meters with the origin at the ground point, baked once and shared by every stage.
+
+function pole(g, x, top, width = 0.12) {
+  g.fillStyle = '#0f172a';
+  g.fillRect(x - width / 2 - 0.03, -top, width + 0.06, top + 0.35);
+  g.fillStyle = '#cbd5e1';
+  g.fillRect(x - width / 2, -top, width, top + 0.35);
+  g.fillStyle = '#f8fafc';
+  g.fillRect(x - width / 2, -top, width * 0.35, top + 0.35);
+}
+
+function outlined(g, fill, stroke, width) {
+  g.fillStyle = fill;
+  g.fill();
+  g.strokeStyle = stroke;
+  g.lineWidth = width;
+  g.stroke();
+}
+
+// Confirmation gate: a hexagonal block on a tall pole. Waiting = hollow with ₿, passed = green tick.
+function bakeGate(passed) {
+  return bakeProp({ w: 2.2, up: 4.6, down: 0.4 }, (g) => {
+    pole(g, 0, 3.2);
+    const cy = -3.65;
+    g.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const a = Math.PI / 6 + (i / 6) * Math.PI * 2;
+      g.lineTo(Math.cos(a) * 0.8, cy + Math.sin(a) * 0.8);
+    }
+    g.closePath();
+    outlined(g, passed ? '#15803d' : '#1e293b', passed ? '#86efac' : '#f7931a', 0.11);
+    if (passed) {
+      g.strokeStyle = '#f0fdf4';
+      g.lineWidth = 0.17;
+      g.beginPath();
+      g.moveTo(-0.34, cy + 0.02);
+      g.lineTo(-0.08, cy + 0.28);
+      g.lineTo(0.38, cy - 0.28);
+      g.stroke();
+    } else {
+      g.fillStyle = '#fdba74';
+      g.scale(0.02, 0.02); // sub-pixel font sizes are unreliable
+      g.font = '900 48px system-ui, sans-serif';
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.fillText('₿', 0, (cy + 0.05) * 50);
+    }
+  });
+}
+
+function bakeFinish() {
+  return bakeProp({ w: 5.4, up: 5.6, down: 0.6 }, (g) => {
+    pole(g, -2.4, 5.2, 0.16);
+    pole(g, 2.4, 5.2, 0.16);
+    const cell = 0.4;
+    for (let row = 0; row < 3; row++) {
+      for (let col = 0; col < 12; col++) {
+        g.fillStyle = (row + col) % 2 ? '#f8fafc' : '#0f172a';
+        g.fillRect(-2.4 + col * cell, -5.2 + row * cell, cell + 0.01, cell + 0.01);
+      }
+    }
+    g.strokeStyle = '#f7931a';
+    g.lineWidth = 0.1;
+    g.strokeRect(-2.4, -5.2, 4.8, 1.2);
+  });
+}
+
+// Gold flag at the best distance: a swallow-tail pennant with a star
+function bakeBestFlag() {
+  return bakeProp({ w: 3.4, up: 3.7, down: 0.4 }, (g) => {
+    pole(g, 0, 3.5);
+    g.beginPath();
+    g.moveTo(0.08, -3.45);
+    g.lineTo(1.6, -3.45);
+    g.lineTo(1.25, -2.95);
+    g.lineTo(1.6, -2.45);
+    g.lineTo(0.08, -2.45);
+    g.closePath();
+    outlined(g, '#fbbf24', '#78350f', 0.06);
+    g.fillStyle = '#78350f';
+    g.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const a = -Math.PI / 2 + (i / 10) * Math.PI * 2;
+      const r = i % 2 ? 0.14 : 0.33;
+      g.lineTo(0.66 + Math.cos(a) * r, -2.93 + Math.sin(a) * r);
+    }
+    g.closePath();
+    g.fill();
+  });
+}
+
+// Warning diamond in front of a surface zone, with a different symbol for each kind
+function bakeZoneSign(type) {
+  const colors = { ice: ['#e0f2fe', '#0369a1'], sand: ['#fde68a', '#7c2d12'], pad: ['#cffafe', '#0e7490'] };
+  const [fill, ink] = colors[type];
+  return bakeProp({ w: 1.6, up: 2.5, down: 0.4 }, (g) => {
+    pole(g, 0, 1.5, 0.09);
+    const cy = -1.75;
+    g.beginPath();
+    g.moveTo(0, cy - 0.66);
+    g.lineTo(0.66, cy);
+    g.lineTo(0, cy + 0.66);
+    g.lineTo(-0.66, cy);
+    g.closePath();
+    outlined(g, fill, ink, 0.09);
+    g.strokeStyle = ink;
+    g.lineWidth = 0.085;
+    g.beginPath();
+    if (type === 'ice') {
+      for (let i = 0; i < 3; i++) {
+        const a = (i / 3) * Math.PI + Math.PI / 6;
+        g.moveTo(Math.cos(a) * 0.34, cy + Math.sin(a) * 0.34);
+        g.lineTo(-Math.cos(a) * 0.34, cy - Math.sin(a) * 0.34);
+      }
+    } else if (type === 'sand') {
+      for (const dy of [-0.18, 0.02, 0.22]) {
+        g.moveTo(-0.32, cy + dy);
+        g.quadraticCurveTo(-0.16, cy + dy - 0.14, 0, cy + dy);
+        g.quadraticCurveTo(0.16, cy + dy + 0.14, 0.32, cy + dy);
+      }
+    } else {
+      for (const dy of [-0.06, 0.2]) {
+        g.moveTo(-0.26, cy + dy);
+        g.lineTo(0, cy + dy - 0.24);
+        g.lineTo(0.26, cy + dy);
+      }
+    }
+    g.stroke();
+  });
+}
+
+// Jump pad: a glowing plate with three chevrons pointing up
+function bakeJumpPad() {
+  return bakeProp({ w: 3.8, up: 1.5, down: 0.4 }, (g) => {
+    const glow = g.createLinearGradient(0, -1.4, 0, 0.1);
+    glow.addColorStop(0, 'rgba(34, 211, 238, 0)');
+    glow.addColorStop(1, 'rgba(34, 211, 238, 0.5)');
+    g.fillStyle = glow;
+    g.fillRect(-1.5, -1.4, 3, 1.5);
+    g.beginPath();
+    g.rect(-1.5, -0.1, 3, 0.24);
+    outlined(g, '#155e75', '#67e8f9', 0.06);
+    for (const x of [-0.95, 0, 0.95]) {
+      for (const [color, width] of [['#083344', 0.26], ['#a5f3fc', 0.14]]) {
+        g.strokeStyle = color;
+        g.lineWidth = width;
+        g.beginPath();
+        g.moveTo(x - 0.3, -0.3);
+        g.lineTo(x, -0.68);
+        g.lineTo(x + 0.3, -0.3);
+        g.stroke();
+      }
+    }
+  });
+}
+
+export function makeTrackSprites() {
+  return {
+    gateWaiting: bakeGate(false),
+    gatePassed: bakeGate(true),
+    finish: bakeFinish(),
+    bestFlag: bakeBestFlag(),
+    pad: bakeJumpPad(),
+    signs: { ice: bakeZoneSign('ice'), sand: bakeZoneSign('sand'), pad: bakeZoneSign('pad') },
+  };
+}
+
+// Soft column above a fuel can showing how high it can be grabbed from (stretched when drawn)
+export function makeFuelBeamSprite() {
+  const w = 64;
+  const h = 128;
+  const c = makeCanvas(w, h);
+  const g = c.getContext('2d');
+  const across = g.createLinearGradient(0, 0, w, 0);
+  across.addColorStop(0, 'rgba(248, 113, 113, 0)');
+  across.addColorStop(0.5, 'rgba(254, 202, 202, 0.62)');
+  across.addColorStop(1, 'rgba(248, 113, 113, 0)');
+  g.fillStyle = across;
+  g.fillRect(0, 0, w, h);
+  g.globalCompositeOperation = 'destination-in';
+  const down = g.createLinearGradient(0, 0, 0, h);
+  down.addColorStop(0, 'rgba(0, 0, 0, 0)');
+  down.addColorStop(0.25, 'rgba(0, 0, 0, 0.75)');
+  down.addColorStop(1, 'rgba(0, 0, 0, 1)');
+  g.fillStyle = down;
+  g.fillRect(0, 0, w, h);
+  return c;
+}
+
 // ---------- Wheels ----------
 // Layers: static backing (tire body, dish, brake) -> rotating sharp/blurred face -> static shine.
 

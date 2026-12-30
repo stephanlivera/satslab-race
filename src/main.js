@@ -1,92 +1,55 @@
-// SatsLab Hill Climb — Main entry point, fixed-timestep loop, input handling, UI, and debug hook
+// SatsLab Hill Climb — run lifecycle, fixed-timestep loop, driving input, HUD, and debug hook.
+// Everything outside the driving view lives in ui.js.
 
 import { STAGES } from './stages.js';
 import { Terrain } from './terrain.js';
 import { ParticleSystem } from './particles.js';
 import { GameSimulation, FIXED_DT, wrapAngle } from './physics.js';
 import { Renderer } from './renderer.js';
-import { makeStagePreview } from './scenery.js';
 import { AudioEngine } from './audio.js';
-import {
-  getStageBest,
-  getAllStageBests,
-  recordRunResult,
-  getSavedMuted,
-  saveMuted,
-  getSavedLastStage,
-  saveLastStage,
-} from './storage.js';
+import { SaveStore, openBrowserStorage } from './storage.js';
+import { distancePay, dailyRun, endlessRun, resultHeadline, storyRun } from './modes.js';
+import { LEVELS, STAR_SATS, evaluateStars, goalProgress, levelStars } from './campaign.js';
+import { utcDateKey } from './daily.js';
+import { GameUI } from './ui.js';
 
+const save = new SaveStore(openBrowserStorage());
 const canvas = document.getElementById('gameCanvas');
 const renderer = new Renderer(canvas);
 const particles = new ParticleSystem();
-const audio = new AudioEngine(getSavedMuted());
+const audio = new AudioEngine(save.data.muted);
 
-// UI elements
-const els = {
-  srAnnouncer: document.getElementById('srAnnouncer'),
-  hud: document.getElementById('hud'),
-  hudStageName: document.getElementById('hudStageName'),
-  hudBestDist: document.getElementById('hudBestDist'),
-  hudDistance: document.getElementById('hudDistance'),
-  hudCoins: document.getElementById('hudCoins'),
-  hudScore: document.getElementById('hudScore'),
-  hudFuelHint: document.getElementById('hudFuelHint'),
-  hudFuelHintLabel: document.getElementById('hudFuelHintLabel'),
-  hudFuelDist: document.getElementById('hudFuelDist'),
-  hudFuelPct: document.getElementById('hudFuelPct'),
-  hudFuelBar: document.getElementById('hudFuelBar'),
-  hudBoostPct: document.getElementById('hudBoostPct'),
-  hudBoostBar: document.getElementById('hudBoostBar'),
-  hudSpeed: document.getElementById('hudSpeed'),
-  hudRpmBar: document.getElementById('hudRpmBar'),
-
-  btnMute: document.getElementById('btnMute'),
-  btnRestartHud: document.getElementById('btnRestartHud'),
-  btnPauseHud: document.getElementById('btnPauseHud'),
-
-  menuOverlay: document.getElementById('menuOverlay'),
-  stageGrid: document.getElementById('stageGrid'),
-  btnStart: document.getElementById('btnStart'),
-  btnMuteMenu: document.getElementById('btnMuteMenu'),
-
-  pauseOverlay: document.getElementById('pauseOverlay'),
-  pauseStageTitle: document.getElementById('pauseStageTitle'),
-  btnResume: document.getElementById('btnResume'),
-  btnPauseRestart: document.getElementById('btnPauseRestart'),
-  btnPauseMenu: document.getElementById('btnPauseMenu'),
-
-  gameOverOverlay: document.getElementById('gameOverOverlay'),
-  goReasonBadge: document.getElementById('goReasonBadge'),
-  goTitle: document.getElementById('goTitle'),
-  goStageSubtitle: document.getElementById('goStageSubtitle'),
-  goDistance: document.getElementById('goDistance'),
-  goScore: document.getElementById('goScore'),
-  goCoins: document.getElementById('goCoins'),
-  goFlips: document.getElementById('goFlips'),
-  goBestDistBadge: document.getElementById('goBestDistBadge'),
-  goBestScoreBadge: document.getElementById('goBestScoreBadge'),
-  goBestSummary: document.getElementById('goBestSummary'),
-  btnRetry: document.getElementById('btnRetry'),
-  btnGoMenu: document.getElementById('btnGoMenu'),
-};
+// HUD elements
+const els = {};
+for (const id of [
+  'srAnnouncer', 'hud', 'hudStageName', 'hudBestDist', 'hudDistance', 'hudCoins', 'hudUnconfirmed',
+  'hudScore', 'hudGoal', 'hudTrick', 'hudTrickLabel', 'hudTrickPoints', 'hudTrickChain', 'hudIntro',
+  'hudIntroText', 'hudFuelHint', 'hudFuelHintLabel', 'hudFuelDist', 'hudFuelPct', 'hudFuelBar',
+  'hudBoostPct', 'hudBoostBar', 'hudSpeed', 'hudRpmBar', 'btnMute', 'btnMuteMenu', 'btnRestartHud',
+  'btnPauseHud',
+]) {
+  els[id] = document.getElementById(id);
+}
 
 // Game state
 let state = 'menu'; // 'menu' | 'playing' | 'paused' | 'gameover'
-let selectedStageIndex = Math.max(
-  0,
-  STAGES.findIndex((s) => s.id === getSavedLastStage())
-);
-let currentStage = STAGES[selectedStageIndex];
+let currentStage = null;
 let terrain = null;
 let sim = null;
-let stageBestAtStart = { bestDistance: 0, bestScore: 0 };
-let beatBestNotified = false;
-let gameOverDelayTimer = 0;
-let pendingGameOverInfo = null;
+let choice = null; // what was picked: { mode, levelIndex } | { mode, stageId } | { mode }
+let run = null; // its run config (see modes.js), or null in the menus
 let runUnrecorded = false; // true from run start until its result has been saved (once)
-let gameOverShownAt = 0;
-const GAME_OVER_GRACE_MS = 300; // ignore Space/Enter taps meant for the run that just ended
+let beatBestNotified = false;
+let introVisible = false;
+let endDelay = 0; // seconds until the results appear, once the run has ended
+let runEnded = false;
+
+const END_DELAY = { crash: 0.55, fuel: 0.25, finish: 1.2 };
+const NEAR_BEST = 50; // meters
+const FUEL_HINT_LEVEL = 55; // percent
+const FUEL_HINT_RANGE = 90; // meters
+const FUEL_CRITICAL = 22; // percent
+const INTRO_TIME = 7; // seconds of driving
 
 // Fixed-timestep accumulator
 let accumulator = 0;
@@ -134,219 +97,153 @@ function announce(text) {
   els.srAnnouncer.textContent = text;
 }
 
-// Save the current run's result. Safe to call from every exit path: records at most once.
-function commitRunResult() {
-  if (!runUnrecorded || !sim) return null;
-  runUnrecorded = false;
-  return recordRunResult(currentStage.id, Math.floor(sim.maxDistance), Math.floor(sim.score));
+// ---------- Run lifecycle ----------
+
+const GRADE_COLORS = { PERFECT: '#fde047', CLEAN: '#4ade80', SKETCHY: '#fdba74' };
+
+function endRun(kind) {
+  runEnded = true;
+  // Brief settle window so the crash tumble or the coast past the line is visible
+  endDelay = END_DELAY[kind];
 }
 
-function createStageWorld(stage) {
-  currentStage = stage;
+const simCallbacks = {
+  onCoinPickup(x, y, combo) {
+    audio.playCoin(combo);
+    renderer.addPopup('+1', x, y, '#fde047', 14);
+  },
+  onFuelPickup(x, y) {
+    audio.playFuel();
+    renderer.addPopup('FUEL FULL!', x, y, '#4ade80', 20);
+  },
+  onFlip(label, count, x, y) {
+    audio.playFlip(count);
+    renderer.addPopup(label, x, y, '#38bdf8', 22);
+  },
+  onTrickBank(result, x, y) {
+    audio.playBank(result.grade, result.chain);
+    const text = `${result.grade || result.label} +${result.points.toLocaleString('en-US')}`;
+    renderer.addPopup(text, x, y, GRADE_COLORS[result.grade] || '#e2e8f0', result.grade === 'PERFECT' ? 23 : 20);
+  },
+  onGate(amount, multiplier, x, y) {
+    audio.playGate();
+    const bonus = multiplier > 1 ? ` (×${multiplier})` : '';
+    const text = amount > 0 ? `${amount} SATS CONFIRMED${bonus}` : 'GATE: +TURBO';
+    renderer.addPopup(text, x, y, '#86efac', 20);
+    if (amount > 0) announce(`${amount} sats confirmed`);
+  },
+  onJumpPad() {
+    audio.playJumpPad();
+  },
+  onPopup(text, x, y, color) {
+    renderer.addPopup(text, x, y, color, 20);
+    announce(text);
+  },
+  onLanding(strength) {
+    audio.playLanding(strength);
+  },
+  onFuelEmpty(x, y) {
+    audio.playSputter();
+    renderer.addPopup('TANK EMPTY - COAST!', x, y, '#ef4444', 20);
+    announce('Tank empty, coasting');
+  },
+  onFinish() {
+    audio.playFinish();
+    renderer.addPopup('BLOCK DELIVERED!', sim.car.x, sim.car.y + 2.6, '#fde047', 26);
+    endRun('finish');
+  },
+  onGameOver(_reason, isCrash) {
+    if (isCrash) audio.playCrash();
+    endRun(isCrash ? 'crash' : 'fuel');
+  },
+};
+
+function createWorld(config, callbacks) {
+  currentStage = config.stage;
   particles.clear();
-  particles.exhaustColor = stage.palette.exhaust;
-  terrain = new Terrain(stage);
-  stageBestAtStart = getStageBest(stage.id);
-  beatBestNotified = false;
-  gameOverDelayTimer = 0;
-  pendingGameOverInfo = null;
-
-  sim = new GameSimulation(stage, terrain, particles, {
-    onCoinPickup(x, y, combo) {
-      audio.playCoin(combo);
-      renderer.addPopup('+25', x, y, '#fde047', 14);
-    },
-    onFuelPickup(x, y) {
-      audio.playFuel();
-      renderer.addPopup('FUEL FULL!', x, y, '#4ade80', 20);
-    },
-    onFlip(label, _bonus, combo, x, y) {
-      audio.playFlip(combo);
-      renderer.addPopup(label, x, y, '#38bdf8', 22);
-    },
-    onPopup(text, x, y, color) {
-      renderer.addPopup(text, x, y, color, 20);
-      announce(text);
-    },
-    onLanding(strength) {
-      audio.playLanding(strength);
-    },
-    onFuelEmpty(x, y) {
-      audio.playSputter();
-      renderer.addPopup('TANK EMPTY - COAST!', x, y, '#ef4444', 20);
-      announce('Tank empty, coasting');
-    },
-    onGameOver(reason, isCrash) {
-      if (isCrash) {
-        audio.playCrash();
-      }
-      pendingGameOverInfo = { reason, isCrash };
-      // Brief settle window so crash sparks & tumble are visible before overlay pops
-      gameOverDelayTimer = isCrash ? 0.55 : 0.25;
-    },
-  });
-
+  particles.exhaustColor = currentStage.palette.exhaust;
+  terrain = new Terrain(currentStage);
+  sim = new GameSimulation(currentStage, terrain, particles, callbacks, config);
+  sim.flagX = config.flagDistance;
   renderer.resetCamera(sim.car.x, sim.car.y);
-}
-
-function showGameOverScreen(reason, isCrash) {
-  state = 'gameover';
-  gameOverShownAt = performance.now();
-  disarmTurbo();
-
-  const dist = Math.floor(sim.maxDistance);
-  const score = Math.floor(sim.score);
-  const result = commitRunResult() || {
-    ...getStageBest(currentStage.id),
-    newBestDistance: false,
-    newBestScore: false,
-  };
-
-  els.goReasonBadge.textContent = reason.toUpperCase();
-  els.goReasonBadge.className = `modal-kicker ${isCrash ? 'danger' : 'warn'}`;
-  els.goTitle.textContent = isCrash ? 'WIPED OUT' : 'OUT OF FUEL';
-  els.goStageSubtitle.textContent = currentStage.name;
-
-  els.goDistance.textContent = `${dist}m`;
-  els.goScore.textContent = score.toLocaleString();
-  els.goCoins.textContent = String(sim.coins);
-  els.goFlips.textContent = String(sim.flips);
-
-  els.goBestDistBadge.classList.toggle('hidden', !result.newBestDistance || dist === 0);
-  els.goBestScoreBadge.classList.toggle('hidden', !result.newBestScore || score === 0);
-  els.goBestSummary.textContent = `${result.bestDistance}m · ${result.bestScore.toLocaleString()} PTS`;
-
-  els.hud.classList.add('hidden');
-  els.pauseOverlay.classList.add('hidden');
-  els.menuOverlay.classList.add('hidden');
-  els.gameOverOverlay.classList.remove('hidden');
-
-  announce(`${reason}. Distance ${dist} meters, score ${score}.`);
-  audio.silence();
-}
-
-// Stage card scenes are drawn once, then the same canvas is reused each time the menu is rebuilt
-const stagePreviews = new Map();
-
-function getStagePreview(stage) {
-  let preview = stagePreviews.get(stage.id);
-  if (!preview) {
-    preview = makeStagePreview(stage);
-    preview.className = 'stage-preview';
-    preview.setAttribute('aria-hidden', 'true');
-    stagePreviews.set(stage.id, preview);
-  }
-  return preview;
-}
-
-function buildStageCards() {
-  const bests = getAllStageBests();
-  els.stageGrid.innerHTML = '';
-
-  STAGES.forEach((stage, idx) => {
-    const best = bests[stage.id] || { bestDistance: 0, bestScore: 0 };
-    const card = document.createElement('button');
-    card.type = 'button';
-    card.className = `stage-card${idx === selectedStageIndex ? ' selected' : ''}`;
-    card.style.setProperty('--stage-accent', stage.accent);
-    card.dataset.index = String(idx);
-
-    card.innerHTML = `
-      <div class="stage-swatch">
-        <span class="stage-num">${idx + 1}</span>
-      </div>
-      <div class="stage-name">${stage.name}</div>
-      <div class="stage-desc">${stage.subtitle}</div>
-      <div class="stage-tags">
-        <span class="stage-tag">${stage.gravityLabel}</span>
-        <span class="stage-tag">${stage.gripLabel}</span>
-      </div>
-      <div class="stage-best">
-        <span>BEST <strong>${best.bestDistance || 0}m</strong></span>
-        <span><strong>${(best.bestScore || 0).toLocaleString()}</strong> PTS</span>
-      </div>
-    `;
-
-    card.querySelector('.stage-swatch').prepend(getStagePreview(stage));
-
-    card.addEventListener('click', () => {
-      audio.unlock();
-      selectStage(idx, true);
-    });
-    card.addEventListener('dblclick', () => {
-      audio.unlock();
-      selectStage(idx, false);
-      startRun();
-    });
-
-    els.stageGrid.appendChild(card);
-  });
-}
-
-function selectStage(indexOrId, playSound = true) {
-  let idx = selectedStageIndex;
-  if (typeof indexOrId === 'number') {
-    idx = ((indexOrId % STAGES.length) + STAGES.length) % STAGES.length;
-  } else if (typeof indexOrId === 'string') {
-    const found = STAGES.findIndex((s) => s.id === indexOrId);
-    if (found >= 0) idx = found;
-  }
-
-  selectedStageIndex = idx;
-  const stage = STAGES[idx];
-  saveLastStage(stage.id);
-
-  // Highlight selected stage card
-  const cards = els.stageGrid.querySelectorAll('.stage-card');
-  cards.forEach((el, i) => {
-    el.classList.toggle('selected', i === selectedStageIndex);
-  });
-
-  // Refresh scenic menu backdrop to match selected stage
-  if (state === 'menu') {
-    createStageWorld(stage);
-  }
-  if (playSound) audio.playClick();
-}
-
-function startRun(stageId = null) {
-  commitRunResult(); // a run abandoned by restarting still counts
-
-  if (stageId) {
-    const found = STAGES.findIndex((s) => s.id === stageId);
-    if (found >= 0) selectedStageIndex = found;
-  }
-  const stage = STAGES[selectedStageIndex];
-  saveLastStage(stage.id);
-
-  createStageWorld(stage);
-  disarmTurbo();
   accumulator = 0;
+  runEnded = false;
+}
+
+function buildRun(pick) {
+  const { upgrades } = save.data;
+  if (pick.mode === 'story') return storyRun(LEVELS[pick.levelIndex], upgrades);
+  if (pick.mode === 'daily') {
+    const today = utcDateKey();
+    return dailyRun(today, save.getDailyBest(today));
+  }
+  return endlessRun(pick.stageId, upgrades, save.getBest(pick.stageId).bestDistance);
+}
+
+function readRun() {
+  return {
+    completed: sim.completed,
+    coins: sim.coins,
+    time: sim.runTime,
+    cleanLandings: sim.cleanLandings,
+    perfectLandings: sim.perfectLandings,
+    trickScore: sim.trickScore,
+    fuel: sim.fuel,
+    flips: sim.flips,
+  };
+}
+
+// Save the current run's result. Safe to call from every exit path: records at most once.
+// Leaving a run early keeps its confirmed sats and distance pay, but not the unconfirmed sats.
+function commitRunResult() {
+  if (!runUnrecorded || !sim || !run) return null;
+  runUnrecorded = false;
+  const stars = run.level ? evaluateStars(run.level, readRun()) : [false, false, false];
+  return save.recordRun({
+    mode: run.mode,
+    key: run.key,
+    distance: Math.floor(sim.maxDistance),
+    score: Math.floor(sim.score),
+    sats: sim.securedSats,
+    stars,
+    time: sim.runTime,
+    starSats: STAR_SATS,
+  });
+}
+
+function startRun(pick, { intro = false } = {}) {
+  commitRunResult(); // a run abandoned by restarting still counts
+  audio.playClick();
+
+  choice = pick;
+  run = buildRun(pick);
+  save.setLast(run.mode, run.mode === 'endless' ? run.stage.id : null);
+  createWorld(run, simCallbacks);
+  disarmTurbo();
+  beatBestNotified = false;
   state = 'playing';
   runUnrecorded = true;
+  lastFrameTime = performance.now();
 
-  els.hudStageName.textContent = stage.name;
-  els.hudStageName.style.color = stage.accent;
-  els.menuOverlay.classList.add('hidden');
-  els.pauseOverlay.classList.add('hidden');
-  els.gameOverOverlay.classList.add('hidden');
+  els.hudStageName.textContent = run.title;
+  els.hudStageName.style.color = run.stage.accent;
+  introVisible = intro;
+  if (intro) els.hudIntroText.textContent = run.level.brief[0];
+  els.hudIntro.classList.toggle('hidden', !intro);
   els.hud.classList.remove('hidden');
-
+  ui.hide();
   updateHud();
 }
 
 function restartRun() {
-  audio.playClick();
-  startRun();
+  if (choice) startRun(choice);
 }
 
 function pauseGame() {
   if (state !== 'playing') return;
   state = 'paused';
   disarmTurbo();
-  els.pauseStageTitle.textContent = currentStage.name;
-  els.pauseOverlay.classList.remove('hidden');
-  announce('Paused');
+  ui.showPause(run.title, sim.unconfirmedSats);
   audio.silence();
 }
 
@@ -355,36 +252,103 @@ function resumeGame() {
   state = 'playing';
   lastFrameTime = performance.now();
   accumulator = 0;
-  els.pauseOverlay.classList.add('hidden');
+  ui.hide();
 }
 
-function returnToMenu() {
-  commitRunResult(); // before the stage cards below read the bests
+// The live scene behind the menus: the parked buggy in the given biome
+function previewStage(stageId) {
+  if (state === 'menu' && sim && currentStage.id === stageId) return;
   state = 'menu';
+  run = null;
   disarmTurbo();
-  accumulator = 0;
+  els.hud.classList.add('hidden');
+  audio.silence();
+  createWorld(endlessRun(stageId, save.data.upgrades), {});
+}
+
+// Leave the run (or its results) for the screen it was started from
+function quitRun() {
+  commitRunResult(); // before the screens below read the save
+  const from = choice;
+  if (from?.mode === 'story') {
+    previewStage(LEVELS[from.levelIndex].biome);
+    ui.showStory(from.levelIndex);
+  } else if (from?.mode === 'endless') {
+    previewStage(from.stageId);
+    ui.showEndless();
+  } else {
+    ui.showHome();
+  }
+}
+
+function goHome() {
+  commitRunResult();
+  ui.showHome();
+}
+
+function showResults() {
+  const record = commitRunResult();
+  if (!record) {
+    goHome();
+    return;
+  }
+  state = 'gameover';
+  disarmTurbo();
+  els.hud.classList.add('hidden');
   audio.silence();
 
-  els.hud.classList.add('hidden');
-  els.pauseOverlay.classList.add('hidden');
-  els.gameOverOverlay.classList.add('hidden');
-  els.menuOverlay.classList.remove('hidden');
+  const { level } = run;
+  const distance = Math.floor(sim.maxDistance);
+  const { completed, crashed } = sim;
+  const finalRun = readRun();
+  const lastLevel = completed && choice.levelIndex === LEVELS.length - 1;
+  let title = crashed ? 'WIPED OUT' : 'OUT OF FUEL';
+  if (completed) title = lastLevel ? 'THE BLOCK IS DELIVERED' : 'LEVEL COMPLETE';
 
-  buildStageCards();
-  createStageWorld(STAGES[selectedStageIndex]);
+  ui.showResults({
+    mode: run.mode,
+    level,
+    levelIndex: choice.levelIndex,
+    kicker: run.title.toUpperCase(),
+    kickerClass: completed ? 'good' : crashed ? 'danger' : 'warn',
+    title,
+    // Asked for again after a visit to the garage, where the balance may have changed
+    headline: () => resultHeadline({
+      run: finalRun,
+      completed,
+      distance,
+      previousBest: record.previousBest,
+      newBestDistance: record.newBestDistance,
+      newStars: record.newStars.filter(Boolean).length,
+      stars: level ? levelStars(save.data.campaign, level.id) : null,
+      level,
+      sats: save.data.sats,
+      upgrades: save.data.upgrades,
+    }),
+    completed,
+    distance,
+    score: Math.floor(sim.score),
+    time: sim.runTime,
+    tricks: sim.trickScore,
+    flips: sim.flips,
+    record,
+    confirmed: sim.confirmedSats,
+    distancePay: distancePay(sim.maxDistance),
+    lost: sim.lostSats,
+  });
 }
 
 function updateMuteButtons() {
-  const muted = audio.muted;
-  els.btnMute.textContent = muted ? 'SFX OFF' : 'SFX ON';
-  els.btnMuteMenu.textContent = muted ? 'AUDIO: OFF (M)' : 'AUDIO: ON (M)';
+  els.btnMute.textContent = audio.muted ? 'SFX OFF' : 'SFX ON';
+  els.btnMuteMenu.textContent = audio.muted ? 'Audio: off' : 'Audio: on';
 }
 
 function toggleMute() {
-  const muted = audio.toggleMute();
-  saveMuted(muted);
+  save.setMuted(audio.toggleMute());
   updateMuteButtons();
 }
+
+// ---------- HUD ----------
 
 // HUD writes go through these caches so unchanged values never touch the DOM
 const hudDistanceText = els.hudDistance.firstChild; // text node before the "m" unit span
@@ -404,49 +368,81 @@ function setHudBar(el, pct) {
   el.style.width = width;
 }
 
+// The single line under the distance: star goals in story mode, otherwise what's next on the road
+function goalLine() {
+  if (run.level) {
+    const live = readRun();
+    return run.level.goals.map((goal) => `★ ${goalProgress(goal, live)}`).join('   ');
+  }
+  const toBest = run.flagDistance - sim.maxDistance;
+  if (run.flagDistance > 0 && toBest > 0 && toBest <= NEAR_BEST) return `BEST IN ${Math.ceil(toBest)}m`;
+  return `NEXT GATE IN ${Math.max(1, Math.ceil(sim.nextGateX - sim.maxDistance))}m`;
+}
+
+function updateFuelHint() {
+  const critical = sim.fuel <= FUEL_CRITICAL;
+  const behind = sim.finished ? null : sim.fuelBehind;
+  let distance = behind;
+  if (behind === null && !sim.finished) {
+    const next = terrain.getNextFuelDistance(sim.car.x);
+    if (next !== null && (sim.fuel <= FUEL_HINT_LEVEL || next <= FUEL_HINT_RANGE)) distance = next;
+  }
+
+  // Once the tank is critical the badge pulses, and shows even when no canister is known ahead
+  const show = !sim.finished && (distance !== null || critical);
+  els.hudFuelHint.classList.toggle('hidden', !show);
+  if (!show) return;
+  els.hudFuelHint.classList.toggle('critical', critical);
+  els.hudFuelHint.classList.toggle('behind', behind !== null);
+  els.hudFuelHint.classList.toggle('no-target', distance === null);
+  setHudText(els.hudFuelHintLabel, behind !== null ? 'FUEL BEHIND' : critical ? 'LOW FUEL' : 'NEXT FUEL');
+  if (distance !== null) setHudText(els.hudFuelDist, `${Math.max(1, Math.round(distance))}m`);
+}
+
+function updateTrickChip() {
+  const { tricks } = sim;
+  const pending = sim.finished ? 0 : tricks.pendingPoints;
+  const show = !sim.finished && (pending > 0 || tricks.chain > 1);
+  els.hudTrick.classList.toggle('hidden', !show);
+  if (!show) return;
+  els.hudTrick.classList.toggle('pending', pending > 0);
+  setHudText(els.hudTrickLabel, pending > 0 ? tricks.pendingLabel : 'CHAIN');
+  setHudText(els.hudTrickPoints, pending > 0 ? String(pending) : '');
+  setHudText(els.hudTrickChain, tricks.chain > 1 ? `×${tricks.chain}` : '');
+}
+
 function updateHud() {
-  if (!sim) return;
+  if (!sim || !run) return;
 
   const dist = Math.floor(sim.maxDistance);
-  const bestDist = Math.max(stageBestAtStart.bestDistance, dist);
-
-  if (
-    state === 'playing' &&
-    !beatBestNotified &&
-    stageBestAtStart.bestDistance > 0 &&
-    dist > stageBestAtStart.bestDistance
-  ) {
+  if (!beatBestNotified && run.flagDistance > 0 && dist > run.flagDistance) {
     beatBestNotified = true;
     renderer.addPopup('NEW BEST!', sim.car.x, sim.car.y + 2.4, '#fde047');
     announce('New best distance');
   }
 
   setHudText(hudDistanceText, String(dist));
-  setHudText(els.hudBestDist, `BEST ${bestDist}m`);
-  setHudText(els.hudCoins, String(sim.coins));
-  setHudText(els.hudScore, Math.floor(sim.score).toLocaleString());
+  setHudText(
+    els.hudBestDist,
+    run.level ? `OF ${run.level.length}m` : `BEST ${Math.max(run.flagDistance, dist)}m`
+  );
+  setHudText(els.hudCoins, String(sim.confirmedSats));
+  setHudText(els.hudUnconfirmed, sim.unconfirmedSats > 0 ? ` +${sim.unconfirmedSats}` : '');
+  setHudText(els.hudScore, Math.floor(sim.score).toLocaleString('en-US'));
+  setHudText(els.hudGoal, goalLine());
+
+  if (introVisible && (sim.runTime > INTRO_TIME || sim.finished)) {
+    introVisible = false;
+    els.hudIntro.classList.add('hidden');
+  }
 
   // Fuel gauge
   setHudText(els.hudFuelPct, `${Math.round(sim.fuel)}%`);
   setHudBar(els.hudFuelBar, sim.fuel);
-  els.hudFuelBar.classList.toggle('warn', sim.fuel <= 40 && sim.fuel > 22);
-  els.hudFuelBar.classList.toggle('critical', sim.fuel <= 22);
-
-  // Fuel badge beside the driving line below 42%: arrow + distance to the next canister. Once the
-  // tank is critical it pulses, and shows even when no canister is known ahead.
-  const critical = sim.fuel <= 22;
-  const nextFuel =
-    sim.fuel <= 42 && !sim.finished ? terrain.getNextFuelDistance(sim.car.x) : null;
-  const showHint = !sim.finished && (nextFuel !== null || critical);
-  els.hudFuelHint.classList.toggle('hidden', !showHint);
-  if (showHint) {
-    els.hudFuelHint.classList.toggle('critical', critical);
-    els.hudFuelHint.classList.toggle('no-target', nextFuel === null);
-    setHudText(els.hudFuelHintLabel, critical ? 'LOW FUEL' : 'NEXT FUEL');
-    if (nextFuel !== null) {
-      setHudText(els.hudFuelDist, `${Math.max(1, Math.round(nextFuel))}m`);
-    }
-  }
+  els.hudFuelBar.classList.toggle('warn', sim.fuel <= 40 && sim.fuel > FUEL_CRITICAL);
+  els.hudFuelBar.classList.toggle('critical', sim.fuel <= FUEL_CRITICAL);
+  updateFuelHint();
+  updateTrickChip();
 
   // Boost gauge
   setHudText(els.hudBoostPct, `${Math.round(sim.boost)}%`);
@@ -459,10 +455,28 @@ function updateHud() {
   setHudBar(els.hudRpmBar, Math.round(sim.car.rpm * 100));
 }
 
-// Keyboard controls
+const ui = new GameUI({
+  save,
+  audio,
+  actions: {
+    startStory: (levelIndex, options) => startRun({ mode: 'story', levelIndex }, options),
+    startEndless: (stageIndex) => startRun({ mode: 'endless', stageId: STAGES[stageIndex].id }),
+    startDaily: () => startRun({ mode: 'daily' }),
+    retry: restartRun,
+    quit: quitRun,
+    resume: resumeGame,
+    previewStage,
+    announce,
+  },
+});
+
+// ---------- Input ----------
+
 let swallowSpaceUp = false; // buttons click on Space keyup, so a handled Space must eat both
 
 window.addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return; // browser shortcuts
+
   // Gas/brake are tracked in every state so a key held across a restart keeps working.
   // Turbo only arms on a fresh press during play (see below).
   const action = KEY_ACTIONS[e.code];
@@ -485,65 +499,27 @@ window.addEventListener('keydown', (e) => {
   }
 
   // Prevent browser scroll on game keys
-  if (
-    e.code === 'ArrowUp' ||
-    e.code === 'ArrowDown' ||
-    e.code === 'ArrowLeft' ||
-    e.code === 'ArrowRight'
-  ) {
-    e.preventDefault();
-  }
+  if (e.code.startsWith('Arrow')) e.preventDefault();
 
   // Unlock Web Audio on first user gesture
   audio.unlock();
+  if (e.repeat) return;
 
-  // Global mute toggle
-  if (e.code === 'KeyM' && !e.repeat) {
+  if (e.code === 'KeyM') {
     toggleMute();
     return;
   }
 
-  if (state === 'menu') {
-    if (e.repeat) return;
-    if (e.code === 'Digit1') selectStage(0);
-    else if (e.code === 'Digit2') selectStage(1);
-    else if (e.code === 'Digit3') selectStage(2);
-    else if (e.code === 'ArrowLeft' || e.code === 'KeyA') selectStage(selectedStageIndex - 1);
-    else if (e.code === 'ArrowRight' || e.code === 'KeyD') selectStage(selectedStageIndex + 1);
-    else if (e.code === 'Enter' || e.code === 'Space') startRun();
+  if (state !== 'playing') {
+    ui.handleKey(e.code);
     return;
   }
 
-  if (state === 'paused') {
-    if (e.repeat) return;
-    if (e.code === 'KeyP' || e.code === 'Escape' || e.code === 'Enter') resumeGame();
-    else if (e.code === 'KeyR') restartRun();
-    return;
-  }
-
-  if (state === 'gameover') {
-    if (e.repeat) return;
-    if (e.code === 'Enter' || e.code === 'Space') {
-      if (performance.now() - gameOverShownAt >= GAME_OVER_GRACE_MS) restartRun();
-    } else if (e.code === 'KeyR') restartRun();
-    else if (e.code === 'Escape') returnToMenu();
-    return;
-  }
-
-  // state === 'playing'
-  if (!e.repeat) {
-    if (e.code === 'KeyR') {
-      restartRun();
-      return;
-    }
-    if (e.code === 'KeyP' || e.code === 'Escape') {
-      pauseGame();
-      return;
-    }
-    if (action === 'turbo') {
-      heldKeys.add(e.code);
-      refreshInputs();
-    }
+  if (e.code === 'KeyR') restartRun();
+  else if (e.code === 'KeyP' || e.code === 'Escape') pauseGame();
+  else if (action === 'turbo') {
+    heldKeys.add(e.code);
+    refreshInputs();
   }
 });
 
@@ -562,9 +538,7 @@ document.addEventListener('click', (e) => {
 
 window.addEventListener('blur', () => {
   clearInputs();
-  if (state === 'playing' && !pendingGameOverInfo) {
-    pauseGame();
-  }
+  if (state === 'playing' && !runEnded) pauseGame();
 });
 
 window.addEventListener('pointerdown', () => {
@@ -575,47 +549,29 @@ window.addEventListener('resize', () => {
   renderer.resize();
 });
 
-// Button listeners
-els.btnStart.addEventListener('click', () => {
-  audio.unlock();
-  startRun();
+// Closing or leaving the page mid-run still saves it
+window.addEventListener('pagehide', () => {
+  commitRunResult();
 });
-els.btnMuteMenu.addEventListener('click', () => {
-  audio.unlock();
-  toggleMute();
+
+// Restored from the back/forward cache: that run is already saved, so start over at Home
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted) goHome();
 });
-els.btnMute.addEventListener('click', () => {
-  audio.unlock();
-  toggleMute();
-});
-els.btnRestartHud.addEventListener('click', () => {
-  audio.unlock();
-  restartRun();
-});
-els.btnPauseHud.addEventListener('click', () => {
-  audio.unlock();
-  pauseGame();
-});
-els.btnResume.addEventListener('click', () => {
-  audio.unlock();
-  resumeGame();
-});
-els.btnPauseRestart.addEventListener('click', () => {
-  audio.unlock();
-  restartRun();
-});
-els.btnPauseMenu.addEventListener('click', () => {
-  audio.unlock();
-  returnToMenu();
-});
-els.btnRetry.addEventListener('click', () => {
-  audio.unlock();
-  restartRun();
-});
-els.btnGoMenu.addEventListener('click', () => {
-  audio.unlock();
-  returnToMenu();
-});
+
+for (const [button, fn] of [
+  [els.btnMute, toggleMute],
+  [els.btnMuteMenu, toggleMute],
+  [els.btnRestartHud, restartRun],
+  [els.btnPauseHud, pauseGame],
+]) {
+  button.addEventListener('click', () => {
+    audio.unlock();
+    fn();
+  });
+}
+
+// ---------- Loop ----------
 
 // Main animation loop with fixed-timestep accumulator and render interpolation
 function frame(now) {
@@ -634,18 +590,13 @@ function frame(now) {
       accumulator -= FIXED_DT;
     }
 
-    // Handle post-crash settle delay before Game Over modal
-    if (pendingGameOverInfo) {
-      gameOverDelayTimer -= clampedDt;
-      if (gameOverDelayTimer <= 0) {
-        const info = pendingGameOverInfo;
-        pendingGameOverInfo = null;
-        showGameOverScreen(info.reason, info.isCrash);
-      }
+    // Settle delay before the results
+    if (runEnded) {
+      endDelay -= clampedDt;
+      if (endDelay <= 0) showResults();
     }
 
-    const alpha = accumulator / FIXED_DT;
-    renderer.render(sim, alpha, clampedDt);
+    renderer.render(sim, accumulator / FIXED_DT, clampedDt);
 
     if (state === 'playing') {
       updateHud();
@@ -678,16 +629,26 @@ function frame(now) {
   requestAnimationFrame(frame);
 }
 
-// Debug hook for automated testing & inspection
+// ---------- Debug hook for automated testing & inspection ----------
+
 window.__game = {
   get state() {
     return state;
+  },
+  get screen() {
+    return ui.screen;
+  },
+  get mode() {
+    return run ? run.mode : null;
+  },
+  get runKey() {
+    return run ? run.key : null;
   },
   get stageId() {
     return currentStage ? currentStage.id : null;
   },
   get stageIndex() {
-    return selectedStageIndex;
+    return ui.stageIndex;
   },
   get car() {
     if (!sim) return null;
@@ -713,8 +674,14 @@ window.__game = {
   get maxDistance() {
     return sim ? sim.maxDistance : 0;
   },
+  get runTime() {
+    return sim ? sim.runTime : 0;
+  },
   get fuel() {
     return sim ? sim.fuel : 0;
+  },
+  get fuelCapacity() {
+    return sim ? sim.fuelCapacity : 0;
   },
   get boost() {
     return sim ? sim.boost : 0;
@@ -722,8 +689,32 @@ window.__game = {
   get coins() {
     return sim ? sim.coins : 0;
   },
+  get confirmedSats() {
+    return sim ? sim.confirmedSats : 0;
+  },
+  get unconfirmedSats() {
+    return sim ? sim.unconfirmedSats : 0;
+  },
+  get nextGate() {
+    return sim ? sim.nextGateX : 0;
+  },
   get flips() {
-    return sim ? sim.flips : 0;
+    return sim ? sim.flips : 0; // banked flips
+  },
+  get trickScore() {
+    return sim ? sim.trickScore : 0;
+  },
+  get pendingTrickPoints() {
+    return sim ? sim.tricks.pendingPoints : 0;
+  },
+  get chain() {
+    return sim ? sim.tricks.chain : 1;
+  },
+  get perfectLandings() {
+    return sim ? sim.perfectLandings : 0;
+  },
+  get cleanLandings() {
+    return sim ? sim.cleanLandings : 0;
   },
   get score() {
     return sim ? sim.score : 0;
@@ -731,14 +722,33 @@ window.__game = {
   get finished() {
     return sim ? sim.finished : false;
   },
+  get completed() {
+    return sim ? sim.completed : false;
+  },
   get gameOverReason() {
     return sim ? sim.gameOverReason : '';
+  },
+  get rules() {
+    return sim ? { ...sim.rules } : null;
+  },
+  get tuning() {
+    return sim ? { ...sim.tuning } : null;
+  },
+  get zones() {
+    return terrain ? terrain.zones.list.map(({ type, start, end }) => ({ type, start, end })) : [];
+  },
+  get pickups() {
+    return terrain ? terrain.pickups.map(({ type, x, y, collected }) => ({ type, x, y, collected })) : [];
   },
   get muted() {
     return audio.muted;
   },
   get best() {
-    return getStageBest(currentStage.id);
+    return save.getBest(currentStage.id);
+  },
+  // A copy of everything that is saved: sats, upgrades, campaign, daily...
+  get save() {
+    return structuredClone(save.data);
   },
   get fps() {
     return Math.round(currentFps);
@@ -747,10 +757,19 @@ window.__game = {
     return terrain ? terrain.getHeight(x) : 0;
   },
   selectStage(idxOrId) {
-    selectStage(idxOrId, false);
+    const index = typeof idxOrId === 'number' ? idxOrId : STAGES.findIndex((s) => s.id === idxOrId);
+    if (state === 'menu' && STAGES[index]) ui.selectStage(index);
   },
+  // Endless run on a stage (default: the selected one)
   start(stageId) {
-    startRun(stageId || null);
+    const stage = STAGES.find((s) => s.id === stageId) || STAGES[ui.stageIndex];
+    startRun({ mode: 'endless', stageId: stage.id });
+  },
+  startStory(levelNumber = 1) {
+    if (LEVELS[levelNumber - 1]) startRun({ mode: 'story', levelIndex: levelNumber - 1 });
+  },
+  startDaily() {
+    startRun({ mode: 'daily' });
   },
   restart() {
     restartRun();
@@ -762,12 +781,11 @@ window.__game = {
     resumeGame();
   },
   toMenu() {
-    returnToMenu();
+    goHome();
   },
 };
 
 // Initialize app
 updateMuteButtons();
-buildStageCards();
-createStageWorld(STAGES[selectedStageIndex]);
+ui.showHome();
 requestAnimationFrame(frame);

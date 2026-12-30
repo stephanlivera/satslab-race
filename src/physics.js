@@ -1,6 +1,10 @@
 // Fixed-timestep 2D hill-climb vehicle physics simulation
 // Coordinate convention: +x right, +y UP, +angle counterclockwise (nose UP)
 
+import { TrickTracker } from './tricks.js';
+import { buildTuning } from './upgrades.js';
+import { DEFAULT_RULES, distancePay, nextGateAfter } from './modes.js';
+
 export const FIXED_DT = 1 / 120;
 export const START_X = 0;
 
@@ -35,15 +39,25 @@ export const VEHICLE_SPEC = {
   turboLocal: { lx: -1.74, ly: 0.36 },
 };
 
-// Powered wheel speeds (rad/s). Gas torque fades out near MAX_WHEEL_SPIN; the wheel itself may
-// roll faster than that (turbo, downhill) up to the numerical limit, without braking the car.
-const MAX_WHEEL_SPIN = 54.0; // ~28 m/s rim speed (~100 km/h)
+// Powered wheel speeds (rad/s). Gas torque fades out near tuning.maxWheelSpin (stock: ~28 m/s rim
+// speed); the wheel itself may roll faster than that (turbo, downhill) up to the numerical limit,
+// without braking the car.
 const MAX_REVERSE_SPIN = -22.0;
 const WHEEL_SPIN_LIMIT = 200.0; // ~104 m/s
 
-// Head / roof contact is fatal above this closing speed (m/s), or when it lasts this long (s)
-const CRASH_IMPACT_SPEED = 4.5;
-const CRASH_CONTACT_TIME = 0.45;
+const BOOST_DRAIN = 36.0; // per second
+
+// Confirmation gates
+const GATE_BOOST = 15;
+const GATE_MAX_MULTIPLIER = 1.5;
+
+// A jump pad fires once, then re-arms when the car is this far from its centre
+const PAD_REARM_DIST = 8;
+
+// A can this far behind the car has been missed; the HUD points back at it for a while
+const FUEL_MISSED_DIST = 2.8;
+const FUEL_BEHIND_TIME = 3;
+const FUEL_BEHIND_RANGE = 40;
 
 // Empty tank: the run ends once nearly stopped, or when no new ground is being covered
 const EMPTY_STOP_SPEED = 0.9;
@@ -81,11 +95,23 @@ export function localToWorld(x, y, angle, lx, ly) {
 }
 
 export class GameSimulation {
-  constructor(stage, terrain, particles, callbacks = {}) {
+  // options: { tuning, rules } from a run config; the defaults are an endless run on a stock buggy
+  constructor(stage, terrain, particles, callbacks = {}, { tuning, rules } = {}) {
     this.stage = stage;
     this.terrain = terrain;
     this.particles = particles;
     this.callbacks = callbacks;
+    this.tuning = tuning || buildTuning();
+    this.rules = { ...DEFAULT_RULES, ...rules };
+    this.flagX = 0; // best distance so far, marked with a flag (0: none)
+    this.tricks = new TrickTracker(stage.gravity, {
+      onFlip: (isBackflip, count) => {
+        const prefix = count >= 3 ? `${count}x ` : count === 2 ? 'DOUBLE ' : '';
+        const label = `${prefix}${isBackflip ? 'BACKFLIP' : 'FRONTFLIP'}!`;
+        this.callbacks.onFlip?.(label, count, this.car.x, this.car.y + 2.2);
+      },
+      onBank: (result) => this.bankTrick(result),
+    });
     this.reset();
   }
 
@@ -133,18 +159,33 @@ export class GameSimulation {
     this.time = 0;
     this.distance = 0;
     this.maxDistance = 0;
-    this.fuel = 100;
-    this.boost = 45; // Start with partial boost ready to use
-    this.coins = 0;
-    this.flips = 0;
-    this.flipBonusScore = 0;
+    this.runTime = 0; // race clock: starts with the first control input
+    this.clockRunning = false;
+    this.fuelCapacity = 100;
+    this.fuel = Math.min(this.fuelCapacity, this.rules.startFuel);
+    this.boost = this.tuning.startBoost; // Start with partial boost ready to use
+    this.coins = 0; // every coin picked up this run
     this.score = 0;
 
-    // Trick & crash trackers
-    this.airTime = 0;
-    this.groundedTimer = 0;
-    this.airAngleAccum = 0;
-    this.airFlipCombo = 0;
+    // Sats: coins stay unconfirmed until the next gate
+    this.confirmedSats = 0;
+    this.unconfirmedSats = 0;
+    this.lostSats = 0;
+    this.nextGateX = nextGateAfter(0, this.rules);
+
+    // Tricks count once they are banked
+    this.tricks.reset();
+    this.trickScore = 0;
+    this.flips = 0;
+    this.perfectLandings = 0;
+    this.cleanLandings = 0; // CLEAN or better
+
+    // Jump pads and missed fuel cans
+    this.firedPad = null;
+    this.missedFuelX = 0;
+    this.missedFuelTimer = 0;
+
+    // Crash trackers
     this.upsideDownTimer = 0;
     this.hullContactTimer = 0; // > 0 while the hull touched ground very recently
     this.roofContactTimer = 0;
@@ -163,8 +204,77 @@ export class GameSimulation {
     // End state
     this.crashed = false;
     this.outOfFuel = false;
+    this.completed = false; // crossed the finish line
     this.finished = false;
     this.gameOverReason = '';
+  }
+
+  // Sats this run is worth right now, if it ended here
+  get securedSats() {
+    return this.confirmedSats + distancePay(this.maxDistance);
+  }
+
+  // Distance back to a can that was just driven past, or null
+  get fuelBehind() {
+    if (this.missedFuelTimer <= 0) return null;
+    const d = this.car.x - this.missedFuelX;
+    return d > 0 && d <= FUEL_BEHIND_RANGE ? d : null;
+  }
+
+  bankTrick(result) {
+    const c = this.car;
+    this.trickScore += result.points;
+    this.flips += result.flips;
+    if (result.grade === 'PERFECT') this.perfectLandings++;
+    if (result.grade === 'PERFECT' || result.grade === 'CLEAN') this.cleanLandings++;
+    this.boost = Math.min(100, this.boost + result.turbo);
+    this.callbacks.onTrickBank?.(result, c.x, c.y + 2.2);
+  }
+
+  // Confirm every waiting sat. The chain multiplier pays extra at gates and the finish line.
+  confirmSats(multiplier) {
+    const amount = Math.round(this.unconfirmedSats * multiplier);
+    this.confirmedSats += amount;
+    this.unconfirmedSats = 0;
+    return amount;
+  }
+
+  passGate() {
+    const multiplier = Math.min(GATE_MAX_MULTIPLIER, this.tricks.chain);
+    const gateX = this.nextGateX;
+    const hadSats = this.unconfirmedSats > 0;
+    const amount = this.confirmSats(multiplier);
+    this.boost = Math.min(100, this.boost + GATE_BOOST);
+    this.nextGateX = nextGateAfter(gateX, this.rules);
+    this.callbacks.onGate?.(amount, hadSats ? multiplier : 1, this.car.x, this.car.y + 2.4);
+  }
+
+  crossFinishLine() {
+    this.tricks.settle();
+    this.confirmSats(Math.min(GATE_MAX_MULTIPLIER, this.tricks.chain));
+    this.completed = true;
+    this.finished = true;
+    this.gameOverReason = 'Finished';
+    this.car.turboActive = false;
+    this.callbacks.onFinish?.();
+  }
+
+  // Launch along the ground normal, once per crossing
+  updateJumpPad() {
+    const c = this.car;
+    if (this.firedPad) {
+      const center = (this.firedPad.start + this.firedPad.end) / 2;
+      if (Math.abs(c.x - center) > PAD_REARM_DIST) this.firedPad = null;
+      return;
+    }
+    if (c.groundedWheels === 0) return;
+    const zone = this.terrain.zones.at(c.x);
+    if (!zone || zone.impulse <= 0) return;
+    const n = this.terrain.getNormal(c.x);
+    c.vx += n.x * zone.impulse;
+    c.vy += n.y * zone.impulse;
+    this.firedPad = zone;
+    this.callbacks.onJumpPad?.();
   }
 
   resetEmptyTank() {
@@ -275,6 +385,12 @@ export class GameSimulation {
     c.brake = brake;
     c.turboActive = turboWanted;
 
+    if (!this.finished) {
+      if (input.gas || input.brake || input.turbo) this.clockRunning = true;
+      if (this.clockRunning) this.runTime += dt;
+      if (this.missedFuelTimer > 0) this.missedFuelTimer -= dt;
+    }
+
     // Fuel & boost consumption
     if (!this.finished) {
       if (hasFuel) {
@@ -283,9 +399,9 @@ export class GameSimulation {
         else if (brake) fuelDrain += 1.45;
         if (turboWanted) {
           fuelDrain += 2.55;
-          this.boost = Math.max(0, this.boost - 36.0 * dt);
+          this.boost = Math.max(0, this.boost - BOOST_DRAIN * this.tuning.boostDrain * dt);
         }
-        this.fuel = Math.max(0, this.fuel - fuelDrain * dt);
+        this.fuel = Math.max(0, this.fuel - fuelDrain * this.tuning.fuelDrain * dt);
 
         if (this.fuel < 25 && !this.lowFuelWarned) {
           this.lowFuelWarned = true;
@@ -339,6 +455,8 @@ export class GameSimulation {
     const avgSpin = (c.wheels[0].spin + c.wheels[1].spin) * 0.5;
     const forwardSpeedAlongBody = c.vx * cosA + c.vy * sinA;
 
+    const { maxWheelSpin } = this.tuning;
+    const stageGrip = stage.grip * this.tuning.grip;
     let groundedCount = 0;
     let maxSlip = 0;
     let landingImpact = 0;
@@ -449,7 +567,7 @@ export class GameSimulation {
           let brakeLock = 0; // direction of travel while braking: spin may not cross zero
           if (gas > 0) {
             // Punchy low-end torque with smooth top-end taper
-            const speedRatio = clamp(w.spin / MAX_WHEEL_SPIN, 0, 1.15);
+            const speedRatio = clamp(w.spin / maxWheelSpin, 0, 1.15);
             const curve = Math.max(0.12, 1.18 - 0.92 * speedRatio * speedRatio);
             const baseDrive = 13.8 * w.driveShare * 2.0; // scaled so 2 wheels sum cleanly
             wheelTorque = baseDrive * curve * (turboWanted ? 1.28 : 1.0);
@@ -477,7 +595,14 @@ export class GameSimulation {
           const vRim = w.spin * VEHICLE_SPEC.wheelRadius;
           const vSlip = vRim - vt;
           const slipStiffness = 5.4;
-          const maxTraction = stage.grip * fn;
+          const zone = this.terrain.zones.at(hit.cx);
+          const maxTraction = (zone ? stageGrip * zone.grip : stageGrip) * fn;
+          if (zone && zone.drag > 0 && !turboWanted) {
+            // Soft sand holds the car back through each wheel; turbo powers over it
+            const hold = -zone.drag * 0.5 * VEHICLE_SPEC.mass * vt;
+            fx += tx * hold;
+            fy += ty * hold;
+          }
           const rawFt = slipStiffness * vSlip;
           const ft = clamp(rawFt, -maxTraction, maxTraction);
 
@@ -522,7 +647,7 @@ export class GameSimulation {
         if (gas > 0) {
           // Rev up to the engine limit, or to road speed when flying faster than that (turbo)
           const revLimit = Math.max(
-            MAX_WHEEL_SPIN * 1.25,
+            maxWheelSpin * 1.25,
             forwardSpeedAlongBody / VEHICLE_SPEC.wheelRadius
           );
           if (w.spin < revLimit) {
@@ -603,6 +728,7 @@ export class GameSimulation {
     // Semi-implicit Euler integration for chassis
     c.vx += (fx / VEHICLE_SPEC.mass) * dt;
     c.vy += (fy / VEHICLE_SPEC.mass) * dt;
+    if (!this.finished) this.updateJumpPad();
     c.omega += (torque / VEHICLE_SPEC.inertia) * dt;
 
     // Clamp angular speed to a controllable hill-climb range (~0.64 turns/s max)
@@ -697,15 +823,16 @@ export class GameSimulation {
         this.roofContactGrace = Math.max(0, this.roofContactGrace - dt);
       }
       this.roofContactTimer = this.roofContactGrace > 0 ? this.roofContactTimer + dt : 0;
-      const heldTooLong = this.roofContactTimer > CRASH_CONTACT_TIME;
+      const { crashImpactSpeed, crashContactTime } = this.tuning;
+      const heldTooLong = this.roofContactTimer > crashContactTime;
 
       const touchingGround = groundedCount > 0 || this.hullContactTimer > 0;
 
-      if (headContact && (headImpact > CRASH_IMPACT_SPEED || heldTooLong)) {
+      if (headContact && (headImpact > crashImpactSpeed || heldTooLong)) {
         this.particles.emitCrashBurst(hx, hy);
         this.screenShake = 1.0;
         this.triggerGameOver('Driver Head Impact', true);
-      } else if (roofHitWhileInverted && (roofImpact > CRASH_IMPACT_SPEED || heldTooLong)) {
+      } else if (roofHitWhileInverted && (roofImpact > crashImpactSpeed || heldTooLong)) {
         this.particles.emitCrashBurst(hx, hy);
         this.screenShake = 0.9;
         this.triggerGameOver('Rolled Over', true);
@@ -729,41 +856,10 @@ export class GameSimulation {
     c.headBobX = clamp(c.headBobX + c.headBobVx * dt, -0.16, 0.16);
     c.headBobY = clamp(c.headBobY + c.headBobVy * dt, -0.14, 0.14);
 
-    // Flip trick detection (airborne full rotations)
+    // Tricks: pending until landed (a crash above has already set `finished`)
     if (!this.finished) {
-      if (groundedCount === 0) {
-        this.airTime += dt;
-        this.groundedTimer = 0;
-        this.airAngleAccum += c.omega * dt;
-
-        const flipThreshold = Math.PI * 1.82; // ~328 deg feels snappy and fair
-        if (Math.abs(this.airAngleAccum) >= flipThreshold) {
-          const isBackflip = this.airAngleAccum > 0;
-          this.airAngleAccum -= Math.sign(this.airAngleAccum) * Math.PI * 2;
-          this.airFlipCombo++;
-          this.flips++;
-
-          const bonus = 250 * this.airFlipCombo;
-          this.flipBonusScore += bonus;
-          this.boost = Math.min(100, this.boost + (this.airFlipCombo > 1 ? 45 : 35));
-
-          const prefix =
-            this.airFlipCombo >= 3
-              ? `${this.airFlipCombo}x `
-              : this.airFlipCombo === 2
-                ? 'DOUBLE '
-                : '';
-          const label = `${prefix}${isBackflip ? 'BACKFLIP' : 'FRONTFLIP'}! +${bonus}`;
-          this.callbacks.onFlip?.(label, bonus, this.airFlipCombo, c.x, c.y + 2.2);
-        }
-      } else {
-        this.groundedTimer += dt;
-        if (this.groundedTimer > 0.09) {
-          this.airTime = 0;
-          this.airAngleAccum = 0;
-          this.airFlipCombo = 0;
-        }
-      }
+      const rearOnly = groundedCount === 1 && c.wheels[0].grounded;
+      this.tricks.update(dt, groundedCount, rearOnly, relPitch, c.omega, this.hullContactTimer > 0);
     }
 
     // Pickup collection (fuel canisters & Sats coins)
@@ -774,13 +870,21 @@ export class GameSimulation {
         const p = pickups[i];
         if (p.collected) continue;
         const dx = p.x - c.x;
+        if (p.type === 'fuel' && !p.passed && dx < -FUEL_MISSED_DIST) {
+          p.passed = true;
+          this.missedFuelX = p.x;
+          this.missedFuelTimer = FUEL_BEHIND_TIME;
+        }
         if (dx < -3.5 || dx > 3.5) continue;
-        const dy = p.y - c.y;
+        let dy = p.y - c.y;
+        // Low gravity: a can may also be grabbed from a little higher up (see the renderer's beam)
+        if (p.type === 'fuel' && dy < 0) dy = Math.min(0, dy + stage.fuelReachUp);
         const hitDist = collectRadius + p.radius;
         if (dx * dx + dy * dy <= hitDist * hitDist) {
           p.collected = true;
           if (p.type === 'fuel') {
-            this.fuel = 100;
+            this.fuel = this.fuelCapacity;
+            this.missedFuelTimer = 0;
             this.boost = Math.min(100, this.boost + 18);
             this.resetEmptyTank();
             this.lowFuelWarned = false;
@@ -788,6 +892,7 @@ export class GameSimulation {
             this.callbacks.onFuelPickup?.(p.x, p.y + 1.0);
           } else if (p.type === 'coin') {
             this.coins++;
+            this.unconfirmedSats++;
             this.boost = Math.min(100, this.boost + 4.5);
             this.coinComboCount = Math.min(10, this.coinComboCount + 1);
             this.coinComboTimer = 0.85;
@@ -799,7 +904,7 @@ export class GameSimulation {
     }
 
     // Update engine RPM (0..1) for audio & HUD
-    const wheelRpm = clamp(Math.abs(avgSpin) / MAX_WHEEL_SPIN, 0, 1);
+    const wheelRpm = clamp(Math.abs(avgSpin) / maxWheelSpin, 0, 1);
     const targetRpm = !hasFuel || this.finished
       ? 0
       : clamp(
@@ -814,11 +919,21 @@ export class GameSimulation {
 
     // Update distance & total score
     this.distance = Math.max(0, c.x - START_X);
-    if (this.distance > this.maxDistance) {
-      this.maxDistance = this.distance;
+    if (!this.finished) {
+      const { length, halveTankAt } = this.rules;
+      this.maxDistance = Math.max(this.maxDistance, this.distance);
+      if (this.maxDistance >= this.nextGateX) this.passGate();
+      if (halveTankAt !== null && this.fuelCapacity > 50 && this.maxDistance >= halveTankAt) {
+        this.fuelCapacity = 50;
+        this.fuel = Math.min(this.fuel, this.fuelCapacity);
+        this.callbacks.onPopup?.('THE HALVING! TANK CUT TO 50%', c.x, c.y + 2.8, '#fde047');
+      }
+      if (length !== null && this.maxDistance >= length) {
+        this.maxDistance = length;
+        this.crossFinishLine();
+      }
     }
-    this.score =
-      Math.floor(this.maxDistance) * 10 + this.coins * 25 + this.flipBonusScore;
+    this.score = Math.floor(this.maxDistance) * 10 + this.coins * 25 + this.trickScore;
 
     // Update active particles
     this.particles.update(dt, stage.gravity);
@@ -897,6 +1012,15 @@ export class GameSimulation {
 
   triggerGameOver(reason, isCrash) {
     if (this.finished) return;
+    if (isCrash) {
+      // Pending tricks and unconfirmed sats go down with the car
+      this.tricks.reset();
+      this.lostSats = this.unconfirmedSats;
+      this.unconfirmedSats = 0;
+    } else {
+      this.tricks.settle();
+      this.confirmSats(1);
+    }
     this.finished = true;
     this.crashed = isCrash;
     this.outOfFuel = !isCrash;

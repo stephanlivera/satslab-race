@@ -177,17 +177,21 @@ export function bakeDetails(stage) {
   };
 }
 
-// pts: visible terrain polyline [{ idx, wy, x, y }] with screen x/y
-export function drawDetails(ctx, details, stage, pts, zoom) {
+// pts: visible terrain polyline [{ idx, wx, wy, x, y }] with screen x/y.
+// zones: surface zones (sorted), which have their own look and stay clear of grass and stones.
+export function drawDetails(ctx, details, stage, pts, zoom, zones) {
   const fade = clamp((zoom - DETAIL_MIN_ZOOM) / 4, 0, 1);
   if (fade <= 0) return;
   const type = stage.palette.surfaceType;
   const seed = stage.seed;
   ctx.globalAlpha = fade;
+  let zone = 0;
 
   for (let i = 1; i < pts.length - 1; i++) {
     const a = pts[i];
     const b = pts[i + 1];
+    while (zone < zones.length && zones[zone].end < a.wx) zone++;
+    if (zone < zones.length && b.wx >= zones[zone].start) continue;
     const idx = a.idx;
     const roll = detRand(idx, seed + 501);
     const pick = detRand(idx, seed + 509);
